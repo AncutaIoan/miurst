@@ -1,4 +1,5 @@
 mod vector_store;
+mod hnsw;
 
 use vector_store::VectorDB;
 use serde_json::json;
