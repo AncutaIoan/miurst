@@ -2,9 +2,13 @@ use rand::{Rng, rng};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 
+use serde::{Serialize, Deserialize};
+use tokio::fs;
+use anyhow::Result;
+
 //
 // ──────────────────────────────────────────────────────────
-//   Data Structures
+//   Graph + Node Data Structures
 // ──────────────────────────────────────────────────────────
 //
 
@@ -40,7 +44,74 @@ impl Graph {
 
 //
 // ──────────────────────────────────────────────────────────
-//   Candidate PQ
+//   Serializable Graph + Node
+// ──────────────────────────────────────────────────────────
+//
+
+#[derive(Serialize, Deserialize)]
+pub struct SerNode {
+    pub embedding: Vec<f32>,
+    pub adj_list: Vec<Vec<usize>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SerGraph {
+    pub max_level: i32,
+    pub enter_point: Option<usize>,
+    pub nodes: Vec<SerNode>,
+
+    pub m: usize,
+    pub ef_construction: usize,
+}
+
+impl Graph {
+    pub fn to_serializable(&self) -> SerGraph {
+        let nodes = self.nodes.iter().map(|n| SerNode {
+            embedding: n.embedding.clone(),
+            adj_list: n.adj_list.clone(),
+        }).collect();
+
+        SerGraph {
+            max_level: self.max_level,
+            enter_point: self.enter_point,
+            nodes,
+            m: self.m,
+            ef_construction: self.ef_construction,
+        }
+    }
+
+    pub fn from_serializable(s: SerGraph, distance: fn(&[f32], &[f32]) -> f32) -> Self {
+        let nodes = s.nodes.into_iter().map(|sn| Node {
+            embedding: sn.embedding,
+            adj_list: sn.adj_list,
+        }).collect();
+
+        Graph {
+            max_level: s.max_level,
+            enter_point: s.enter_point,
+            nodes,
+            m: s.m,
+            ef_construction: s.ef_construction,
+            distance,
+        }
+    }
+
+    pub async fn save(&self, path: &str) -> Result<()> {
+        let json = serde_json::to_string_pretty(&self.to_serializable())?;
+        fs::write(path, json).await?;
+        Ok(())
+    }
+
+    pub async fn load(path: &str, distance: fn(&[f32], &[f32]) -> f32) -> Result<Self> {
+        let txt = fs::read_to_string(path).await?;
+        let s: SerGraph = serde_json::from_str(&txt)?;
+        Ok(Graph::from_serializable(s, distance))
+    }
+}
+
+//
+// ──────────────────────────────────────────────────────────
+//   HNSW Core Logic (unchanged)
 // ──────────────────────────────────────────────────────────
 //
 
@@ -67,12 +138,6 @@ impl PartialEq for Candidate {
 }
 impl Eq for Candidate {}
 
-//
-// ──────────────────────────────────────────────────────────
-//   Level Sampler (Real HNSW probabilistic model)
-// ──────────────────────────────────────────────────────────
-//
-
 impl Graph {
     pub fn sample_level(&self) -> usize {
         if self.m <= 1 {
@@ -89,12 +154,6 @@ impl Graph {
         (-r.ln() * norm).floor() as usize
     }
 }
-
-//
-// ──────────────────────────────────────────────────────────
-//   Greedy Search (top-down)
-// ──────────────────────────────────────────────────────────
-//
 
 impl Graph {
     fn greedy_search(&self, query: &[f32], start: usize, level: usize) -> usize {
@@ -134,12 +193,6 @@ impl Graph {
     }
 }
 
-//
-// ──────────────────────────────────────────────────────────
-//   EF-Construction Search (bottom layer)
-// ──────────────────────────────────────────────────────────
-//
-
 impl Graph {
     fn ef_search(&self, query: &[f32], start: usize, ef: usize, level: usize) -> Vec<usize> {
         let mut visited = HashSet::new();
@@ -147,10 +200,7 @@ impl Graph {
         let mut results = BinaryHeap::new();
 
         let d0 = (self.distance)(query, &self.nodes[start].embedding);
-        let start_cand = Candidate {
-            id: start,
-            dist: d0,
-        };
+        let start_cand = Candidate { id: start, dist: d0 };
 
         candidates.push(start_cand);
         results.push(start_cand);
@@ -184,19 +234,9 @@ impl Graph {
             }
         }
 
-        results
-            .into_sorted_vec()
-            .into_iter()
-            .map(|c| c.id)
-            .collect()
+        results.into_sorted_vec().into_iter().map(|c| c.id).collect()
     }
 }
-
-//
-// ──────────────────────────────────────────────────────────
-//   Heuristic Neighbor Selection (HNSW paper algorithm)
-// ──────────────────────────────────────────────────────────
-//
 
 impl Graph {
     fn select_neighbors(&self, query: &[f32], candidates: &[usize]) -> Vec<usize> {
@@ -207,7 +247,7 @@ impl Graph {
 
         sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
 
-        let mut selected: Vec<usize> = Vec::new();
+        let mut selected:Vec<usize> = Vec::new();
 
         for (id, dist) in sorted {
             let mut good = true;
@@ -232,18 +272,9 @@ impl Graph {
     }
 }
 
-//
-// ──────────────────────────────────────────────────────────
-//   Connect (bidirectional, layer-safe)
-// ──────────────────────────────────────────────────────────
-//
-
 impl Graph {
     fn connect(&mut self, a: usize, b: usize, level: usize) {
-        if level >= self.nodes[a].adj_list.len() {
-            return;
-        }
-        if level >= self.nodes[b].adj_list.len() {
+        if level >= self.nodes[a].adj_list.len() || level >= self.nodes[b].adj_list.len() {
             return;
         }
 
@@ -265,24 +296,16 @@ impl Graph {
     }
 }
 
-//
-// ──────────────────────────────────────────────────────────
-//   INSERT — Correct, full multilayer HNSW logic
-// ──────────────────────────────────────────────────────────
-//
-
 impl Graph {
     pub fn insert(&mut self, embedding: Vec<f32>) -> usize {
         let new_level = self.sample_level();
         let new_id = self.nodes.len();
 
-        // Insert node FIRST (required for safety)
         self.nodes.push(Node {
             embedding,
             adj_list: vec![Vec::new(); new_level + 1],
         });
 
-        // First node case
         if self.enter_point.is_none() {
             self.enter_point = Some(new_id);
             self.max_level = new_level as i32;
@@ -291,17 +314,13 @@ impl Graph {
 
         let mut curr = self.enter_point.unwrap();
 
-        // Top-down greedy search
         for layer in ((new_level + 1)..=self.max_level as usize).rev() {
             curr = self.greedy_search(&self.nodes[new_id].embedding, curr, layer);
         }
 
-        // Bottom layers
         for layer in (0..=new_level).rev() {
-            let ef = self.ef_construction;
-            let neighbors = self.ef_search(&self.nodes[new_id].embedding, curr, ef, layer);
+            let neighbors = self.ef_search(&self.nodes[new_id].embedding, curr, self.ef_construction, layer);
 
-            // Layer-safe neighbor filtering
             let valid: Vec<usize> = neighbors
                 .into_iter()
                 .filter(|&nid| layer < self.nodes[nid].adj_list.len())
@@ -331,26 +350,19 @@ impl Graph {
     }
 }
 
-//
-// ──────────────────────────────────────────────────────────
-//   SEARCH — True HNSW greedy + ef-search
-// ──────────────────────────────────────────────────────────
-//
-
 impl Graph {
     pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<usize> {
         let mut curr = self.enter_point.unwrap();
 
-        // Greedy top-down
         for layer in (1..=self.max_level).rev() {
             curr = self.greedy_search(query, curr, layer as usize);
         }
 
-        // Bottom ef-search
         let candidates = self.ef_search(query, curr, ef, 0);
         candidates.into_iter().take(k).collect()
     }
 }
+
 
 #[cfg(test)]
 mod tests {
