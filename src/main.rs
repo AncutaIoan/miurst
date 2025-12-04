@@ -1,33 +1,22 @@
 mod vector_store;
 mod hnsw;
 
-use vector_store::VectorDB;
 use serde_json::json;
+use crate::vector_store::EmbeddedDB;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let db = VectorDB::new();
+async fn main() {
+    let db = EmbeddedDB::new(16, 64);
 
-    // Insert vectors
-    db.insert(vec![1.0, 0.0, 0.0], json!({"text": "A"})).await;
-    db.insert(vec![0.0, 1.0, 0.0], json!({"text": "B"})).await;
-    db.insert(vec![1.0, 1.0, 0.0], json!({"text": "C"})).await;
+    // insert
+    let id = db.insert(vec![0.1, 0.9, 0.3], json!({"doc_id": 123})).await;
+    println!("Inserted item with id: {}", id);
 
-    // Query
-    let results = db.query(vec![0.9, 0.1, 0.0], 2).await;
-    println!("Query results:");
+    // query
+    let query_vec = vec![0.1, 0.8, 0.25];
+    let results = db.query(query_vec, 5, 64).await;
+
     for (id, score, item) in results {
-        println!("{}  score={:.3}  {:?}", id, score, item.metadata);
+        println!("Hit: {} (score = {}), metadata = {}", id, score, item.metadata);
     }
-
-    // Save database
-    db.save("vectors.json").await?;
-
-    // Load into a new instance
-    let new_db = VectorDB::new();
-    new_db.load("vectors.json").await?;
-
-    println!("Loaded DB entries: {:?}", new_db.query(vec![1.0, 0.0, 0.0], 3).await);
-
-    Ok(())
 }
