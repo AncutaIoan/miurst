@@ -5,8 +5,11 @@ use tokio::sync::RwLock;
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::hnsw::Graph;
+use crate::hnsw::{Graph, l2};
 
+//
+// Vector + metadata entry
+//
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorItem {
     pub id: String,
@@ -14,6 +17,9 @@ pub struct VectorItem {
     pub metadata: serde_json::Value,
 }
 
+//
+// Simple metadata store
+//
 #[derive(Clone)]
 pub struct VectorDB {
     pub(crate) inner: Arc<RwLock<HashMap<String, VectorItem>>>,
@@ -26,11 +32,7 @@ impl VectorDB {
         }
     }
 
-    pub async fn insert(
-        &self,
-        vector: Vec<f32>,
-        metadata: serde_json::Value,
-    ) -> String {
+    pub async fn insert(&self, vector: Vec<f32>, metadata: serde_json::Value) -> String {
         let id = Uuid::new_v4().to_string();
 
         let item = VectorItem {
@@ -43,35 +45,37 @@ impl VectorDB {
         id
     }
 
-    fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-        let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm_a == 0.0 || norm_b == 0.0 {
+        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+
+        if na == 0.0 || nb == 0.0 {
             return 0.0;
         }
-        dot / (norm_a * norm_b)
+
+        dot / (na * nb)
     }
 
     pub async fn save(&self, path: &str) -> Result<()> {
-        let db = self.inner.read().await;
-        let json = serde_json::to_string_pretty(&*db)?;
+        let guard = self.inner.read().await;
+        let json = serde_json::to_string_pretty(&*guard)?;
         fs::write(path, json).await?;
         Ok(())
     }
 
     pub async fn load(&self, path: &str) -> Result<()> {
         let txt = fs::read_to_string(path).await?;
-        let map: HashMap<String, VectorItem> = serde_json::from_str(&txt)?;
-        let mut db = self.inner.write().await;
-        *db = map;
+        let parsed: HashMap<String, VectorItem> = serde_json::from_str(&txt)?;
+        let mut guard = self.inner.write().await;
+        *guard = parsed;
         Ok(())
     }
 }
 
 //
 // ──────────────────────────────────────────────────────────
-//   Embedded Vector DB (HNSW + metadata)
+//   Embedded Vector DB: HNSW + metadata
 // ──────────────────────────────────────────────────────────
 //
 
@@ -79,15 +83,18 @@ impl VectorDB {
 pub struct EmbeddedDB {
     pub store: VectorDB,
     index: Arc<RwLock<Graph>>,
-    id_mapping: Arc<RwLock<Vec<String>>>,
+    pub id_mapping: Arc<RwLock<Vec<String>>>,
 }
 
 impl EmbeddedDB {
-    pub fn new(m: usize, ef_construction: usize) -> Self {
-        fn l2(a: &[f32], b: &[f32]) -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
-        }
+    pub async fn get_mapping(&self) -> Vec<String> {
+        self.id_mapping.read().await.clone()
+    }
+}
 
+
+impl EmbeddedDB {
+    pub fn new(m: usize, ef_construction: usize) -> Self {
         Self {
             store: VectorDB::new(),
             index: Arc::new(RwLock::new(Graph::new(m, ef_construction, l2))),
@@ -95,11 +102,10 @@ impl EmbeddedDB {
         }
     }
 
-    pub async fn insert(
-        &self,
-        vector: Vec<f32>,
-        metadata: serde_json::Value,
-    ) -> String {
+    //
+    // INSERT
+    //
+    pub async fn insert(&self, vector: Vec<f32>, metadata: serde_json::Value) -> String {
         let id = self.store.insert(vector.clone(), metadata).await;
 
         let mut index = self.index.write().await;
@@ -119,6 +125,9 @@ impl EmbeddedDB {
         id
     }
 
+    //
+    // QUERY
+    //
     pub async fn query(
         &self,
         vector: Vec<f32>,
@@ -134,80 +143,65 @@ impl EmbeddedDB {
         let mapping = self.id_mapping.read().await;
         let db = self.store.inner.read().await;
 
-        let node_ids = index.search(&vector, top_k, ef);
+        let hnsw_ids = index.search(&vector, top_k, ef);
 
-        let mut results: Vec<_> = node_ids.into_iter().filter_map(|nid| {
-            let uuid = mapping.get(nid)?;
-            let item = db.get(uuid)?.clone();
-            let score = VectorDB::cosine_similarity(&vector, &item.vector);
-            Some((uuid.clone(), score, item))
-        })
+        let mut results: Vec<_> = hnsw_ids
+            .into_iter()
+            .filter_map(|nid| {
+                let uuid = mapping.get(nid as usize)?;
+                let item = db.get(uuid)?.clone();
+                let score = VectorDB::cosine_similarity(&vector, &item.vector);
+                Some((uuid.clone(), score, item))
+            })
             .collect();
 
         results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         results.truncate(top_k);
-
         results
     }
 
     //
-    // Persistence
+    // SAVE index + mapping + metadata
     //
-
-    pub async fn save_index(&self, path: &str) -> Result<()> {
-        let index = self.index.read().await;
-        index.save(path).await
-    }
-
-    pub async fn load_index(&self, path: &str) -> Result<()> {
-        fn l2(a: &[f32], b: &[f32]) -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
-        }
-
-        let loaded = Graph::load(path, l2).await?;
-        let mut index = self.index.write().await;
-        *index = loaded;
-        Ok(())
-    }
-
-    pub async fn save_mapping(&self, path: &str) -> Result<()> {
-        let map = self.id_mapping.read().await;
-        let json = serde_json::to_string_pretty(&*map)?;
-        fs::write(path, json).await?;
-        Ok(())
-    }
-
-    pub async fn load_mapping(&self, path: &str) -> Result<()> {
-        let txt = fs::read_to_string(path).await?;
-        let v: Vec<String> = serde_json::from_str(&txt)?;
-        let mut map = self.id_mapping.write().await;
-        *map = v;
-        Ok(())
-    }
-
     pub async fn save_all(&self, dir: &str) -> Result<()> {
-        // Ensure directory exists
         if tokio::fs::metadata(dir).await.is_err() {
             tokio::fs::create_dir_all(dir).await?;
         }
 
-        self.save_index(&format!("{}/index.json", dir)).await?;
-        self.save_mapping(&format!("{}/mapping.json", dir)).await?;
-        self.store.save(&format!("{}/store.json", dir)).await?;
+        let index_path = format!("{}/index.bin", dir);
+        let mapping_path = format!("{}/mapping.json", dir);
+        let store_path = format!("{}/store.json", dir);
+
+        self.index.read().await.save(&index_path).await?;
+        self.store.save(&store_path).await?;
+
+        let map = self.id_mapping.read().await;
+        let json = serde_json::to_string_pretty(&*map)?;
+        fs::write(&mapping_path, json).await?;
+
         Ok(())
     }
 
-
+    //
+    // LOAD index + mapping + metadata
+    //
     pub async fn load_all(&self, dir: &str) -> Result<()> {
-        // Optional: ensure directory exists
-        if tokio::fs::metadata(dir).await.is_err() {
-            anyhow::bail!("Database directory '{}' does not exist", dir);
-        }
+        let index_path = format!("{}/index.bin", dir);
+        let mapping_path = format!("{}/mapping.json", dir);
+        let store_path = format!("{}/store.json", dir);
 
-        self.load_index(&format!("{}/index.json", dir)).await?;
-        self.load_mapping(&format!("{}/mapping.json", dir)).await?;
-        self.store.load(&format!("{}/store.json", dir)).await?;
+        // Load index
+        let loaded_graph = Graph::load(&index_path, l2).await?;
+        *self.index.write().await = loaded_graph;
+
+        // Load mapping
+        let txt = fs::read_to_string(&mapping_path).await?;
+        let parsed: Vec<String> = serde_json::from_str(&txt)?;
+        *self.id_mapping.write().await = parsed;
+
+        // Load metadata store
+        self.store.load(&store_path).await?;
+
         Ok(())
     }
-
 }
