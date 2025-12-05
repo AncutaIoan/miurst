@@ -1,37 +1,47 @@
 use anyhow::Result;
 use serde_json::json;
-
 use miurst::embedded_db::EmbeddedDB;
 
-/// This is ONLY for testing.
-/// Replace it with your real embedding model.
+/// Fake embedder used only for demo.
+/// Replace with your service-level embedding.
 fn fake_embed(text: &str) -> Vec<f32> {
-    // Example:
-    // Convert each char to f32 and pad to dim 32
     let mut v: Vec<f32> = text
         .bytes()
         .map(|b| b as f32 / 255.0)
         .collect();
-
     v.resize(32, 0.0);
     v
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    println!("Miurst Example: Insert + Query");
+    println!("Miurst Example: Insert + Query + Load Snapshot\n");
 
-    // Create DB components
-    // These files will be created on disk!
+    //
+    // Initialize DB
+    //
     let db = EmbeddedDB::new(
-        16,                 // HNSW M
-        64,                 // ef_construction
-        "chunks.db",        // chunk store
-        "metadata.db",      // metadata store
+        16,
+        64,
+        "chunks.db",
+        "metadata.db",
     )?;
 
     //
-    // INSERT SOME DOCUMENTS
+    // LOAD SNAPSHOT IF EXISTS
+    //
+    let snapshot_dir = "snapshot";
+
+    if std::path::Path::new(snapshot_dir).exists() {
+        println!("Loading snapshot...");
+        db.load_all(snapshot_dir).await?;
+        println!("Snapshot loaded.\n");
+    } else {
+        println!("No existing snapshot found.\n");
+    }
+
+    //
+    // INSERT DOCUMENTS
     //
     let docs = vec![
         "Rust is a systems programming language.",
@@ -41,10 +51,10 @@ async fn main() -> Result<()> {
         "Dogs are loyal companions.",
     ];
 
-    println!("\nInserting documents...\n");
+    println!("Inserting documents...\n");
 
     for text in &docs {
-        let embedding = fake_embed(text);     // vectorize text
+        let embedding = fake_embed(text);
         let metadata = json!({
             "source": "example",
             "length": text.len()
@@ -55,7 +65,7 @@ async fn main() -> Result<()> {
     }
 
     //
-    // RUN A QUERY
+    // QUERY
     //
     let query_text = "Tell me about Rust programming";
     let query_vec = fake_embed(query_text);
@@ -73,11 +83,11 @@ async fn main() -> Result<()> {
     }
 
     //
-    // SAVE EVERYTHING
+    // SAVE SNAPSHOT
     //
     println!("Saving DB snapshot...");
-    db.save_all("snapshot").await?;
-    println!("Saved to /snapshot folder.");
+    db.save_all(snapshot_dir).await?;
+    println!("Saved to snapshot/ folder.");
 
     Ok(())
 }

@@ -1,14 +1,12 @@
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 
 use crate::format::{
-    Superblock,
-    NodeRecord,
-    PAGE_SIZE,
-    PAGE_HEADER_SIZE,
     node_records_per_page,
+    NodeRecord,
+    Superblock,
 };
-use crate::pagestore::PageStoreRO;
 use crate::hnsw::l2;
+use crate::pagestore::PageStoreRO;
 
 /// Read-only paged index.
 pub struct PagedIndex {
