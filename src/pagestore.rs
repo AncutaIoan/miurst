@@ -1,8 +1,3 @@
-// src/pagestore.rs
-//
-// PageStore: mmap-backed paged file with per-page header + checksum.
-//
-
 use crate::format::{
     PAGE_SIZE, PageHeader, PAGE_HEADER_SIZE, page_offset,
     Superblock, MAGIC_INDEX

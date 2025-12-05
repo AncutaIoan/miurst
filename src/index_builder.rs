@@ -1,8 +1,3 @@
-// src/index_builder.rs
-//
-// Build a paged + mmap-friendly index.db file from an in-memory Graph.
-//
-
 use anyhow::Result;
 
 use crate::format::{

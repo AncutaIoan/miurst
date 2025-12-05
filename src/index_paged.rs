@@ -1,8 +1,3 @@
-// src/index_paged.rs
-//
-// Read-only mmap-backed view of a paged HNSW index.
-//
-
 use anyhow::{Result, bail};
 
 use crate::format::{

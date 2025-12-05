@@ -1,75 +1,83 @@
-mod vector_store;
-mod hnsw;
-
-use serde_json::json;
 use anyhow::Result;
-use crate::vector_store::EmbeddedDB;
+use serde_json::json;
+
+use miurst::embedded_db::EmbeddedDB;
+
+/// This is ONLY for testing.
+/// Replace it with your real embedding model.
+fn fake_embed(text: &str) -> Vec<f32> {
+    // Example:
+    // Convert each char to f32 and pad to dim 32
+    let mut v: Vec<f32> = text
+        .bytes()
+        .map(|b| b as f32 / 255.0)
+        .collect();
+
+    v.resize(32, 0.0);
+    v
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // --------------------------------------------------
-    // 1. Create a new embedded DB
-    // --------------------------------------------------
-    // M = 16, ef_construction = 64 (good defaults)
-    let db = EmbeddedDB::new(16, 64);
+    println!("Miurst Example: Insert + Query");
 
-    println!("Inserting sample vectors...");
+    // Create DB components
+    // These files will be created on disk!
+    let db = EmbeddedDB::new(
+        16,                 // HNSW M
+        64,                 // ef_construction
+        "chunks.db",        // chunk store
+        "metadata.db",      // metadata store
+    )?;
 
-    // --------------------------------------------------
-    // 2. Insert vectors
-    // ---------------------------------------------------
-    let id1 = db.insert(vec![0.1, 0.9, 0.3], json!({ "label": "A" })).await;
-    let id2 = db.insert(vec![0.15, 0.82, 0.35], json!({ "label": "B" })).await;
-    let id3 = db.insert(vec![0.9, 0.1, 0.2], json!({ "label": "C" })).await;
+    //
+    // INSERT SOME DOCUMENTS
+    //
+    let docs = vec![
+        "Rust is a systems programming language.",
+        "Cats are wonderful pets.",
+        "HNSW is a fast ANN algorithm.",
+        "Rust ownership prevents data races.",
+        "Dogs are loyal companions.",
+    ];
 
-    println!("Inserted IDs: {id1}, {id2}, {id3}");
+    println!("\nInserting documents...\n");
 
-    // --------------------------------------------------
-    // 3. Query before saving
-    // --------------------------------------------------
-    println!("\nQuerying before saving...");
+    for text in &docs {
+        let embedding = fake_embed(text);     // vectorize text
+        let metadata = json!({
+            "source": "example",
+            "length": text.len()
+        });
 
-    let query = vec![0.12, 0.88, 0.28];
-    let results = db.query(query.clone(), 3, 64).await;
-
-    for (uuid, score, item) in &results {
-        println!(
-            "→ hit: uuid = {}, score = {:.4}, metadata = {}",
-            uuid, score, item.metadata
-        );
+        let external_id = db.insert(embedding, text.to_string(), metadata).await?;
+        println!("Inserted: \"{}\"  (id = {})", text, external_id);
     }
 
-    // --------------------------------------------------
-    // 4. Save index + mapping + metadata
-    // --------------------------------------------------
-    println!("\nSaving index + metadata...");
+    //
+    // RUN A QUERY
+    //
+    let query_text = "Tell me about Rust programming";
+    let query_vec = fake_embed(query_text);
 
-    db.save_all("mydb").await?;
-    println!("Saved DB to './mydb'");
+    println!("\nSearching for: \"{}\"\n", query_text);
 
-    // --------------------------------------------------
-    // 5. Create a fresh DB instance
-    // --------------------------------------------------
-    println!("\nLoading DB into a new instance...");
+    let results = db.query(query_vec, 3, 64).await?;
 
-    let db2 = EmbeddedDB::new(16, 64);
-    db2.load_all("mydb").await?;
-
-    // --------------------------------------------------
-    // 6. Query again after reload
-    // --------------------------------------------------
-    println!("\nQuerying after loading DB...");
-
-    let results2 = db2.query(query.clone(), 3, 64).await;
-
-    for (uuid, score, item) in &results2 {
-        println!(
-            "→ hit: uuid = {}, score = {:.4}, metadata = {}",
-            uuid, score, item.metadata
-        );
+    for (i, r) in results.iter().enumerate() {
+        println!("Result {i}:");
+        println!("  Score:     {}", r.score);
+        println!("  Chunk:     {}", r.chunk);
+        println!("  Metadata:  {}", r.metadata);
+        println!();
     }
 
-    println!("\nReloaded DB returns identical results!");
+    //
+    // SAVE EVERYTHING
+    //
+    println!("Saving DB snapshot...");
+    db.save_all("snapshot").await?;
+    println!("Saved to /snapshot folder.");
 
     Ok(())
 }

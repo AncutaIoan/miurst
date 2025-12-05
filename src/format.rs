@@ -1,10 +1,3 @@
-// src/format.rs
-//
-// Low-level on-disk layout definitions for the Miurst index.
-//
-// This is intentionally small and has no I/O logic.
-//
-
 use std::mem;
 
 /// Size of a physical page in bytes (must match OS page size for mmap efficiency).

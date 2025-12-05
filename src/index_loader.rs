@@ -1,8 +1,3 @@
-// src/index_loader.rs
-//
-// Load a paged index.db file back into an in-memory Graph.
-//
-
 use anyhow::{Result, bail};
 
 use crate::format::{
