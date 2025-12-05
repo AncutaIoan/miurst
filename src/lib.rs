@@ -1,2 +1,11 @@
 pub mod vector_store;
 pub mod hnsw;
+mod wal;
+pub mod pagestore;
+pub mod format;
+mod index_paged;
+mod index_builder;
+mod index_loader;
+mod chunkstore;
+mod metastore;
+mod embedded_db;
