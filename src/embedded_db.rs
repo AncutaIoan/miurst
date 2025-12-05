@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -34,6 +35,19 @@ pub struct EmbeddedDB {
     pub wal: Arc<RwLock<Wal>>,
 }
 
+/// Normalize a vector in-place to unit L2 norm.
+/// This makes L2 distance on these vectors equivalent to cosine distance.
+fn normalize_in_place(v: &mut [f32]) {
+    let norm_sq: f32 = v.iter().map(|x| x * x).sum();
+    if norm_sq == 0.0 {
+        return;
+    }
+    let norm = norm_sq.sqrt();
+    for x in v.iter_mut() {
+        *x /= norm;
+    }
+}
+
 impl EmbeddedDB {
     pub fn new(
         m: usize,
@@ -55,10 +69,14 @@ impl EmbeddedDB {
     /// WAL-first ensures crash safety.
     pub async fn insert(
         &self,
-        embedding: Vec<f32>,
+        mut embedding: Vec<f32>,
         text_chunk: String,
         metadata: Value,
     ) -> Result<String> {
+        // Normalize embedding once. From this point on, everything (WAL + HNSW)
+        // operates on unit vectors. L2 distance <-> cosine similarity.
+        normalize_in_place(&mut embedding);
+
         let external_id = Uuid::new_v4().to_string();
 
         // 1) Persist chunk
@@ -73,7 +91,7 @@ impl EmbeddedDB {
             ms.insert(MetaRecord { data: metadata.clone() })?
         };
 
-        // 3) WAL BEFORE touching HNSW
+        // 3) WAL BEFORE touching HNSW (store normalized embedding)
         {
             let mut wal = self.wal.write().await;
             wal.append(&WalEntry {
@@ -84,7 +102,7 @@ impl EmbeddedDB {
             })?;
         }
 
-        // 4) Apply to in-memory HNSW
+        // 4) Apply to in-memory HNSW (normalized embedding)
         let internal_id = {
             let mut idx = self.index.write().await;
             idx.insert(embedding)
@@ -101,17 +119,22 @@ impl EmbeddedDB {
 
     pub async fn query(
         &self,
-        vector: Vec<f32>,
+        mut vector: Vec<f32>,
         top_k: usize,
         ef: usize,
     ) -> Result<Vec<QueryHit>> {
+        // Normalize query vector so HNSW L2 search is equivalent to cosine.
+        normalize_in_place(&mut vector);
+
         let index_guard = self.index.read().await;
         if index_guard.enter_point.is_none() {
             return Ok(vec![]);
         }
 
         let internal_ids = index_guard.search(&vector, top_k, ef);
-        let mut results = Vec::new();
+
+        // Deduplicate by chunk_id so we don’t return the same chunk multiple times.
+        let mut by_chunk: HashMap<_, QueryHit> = HashMap::new();
 
         for node_id in internal_ids {
             let entry = {
@@ -136,14 +159,29 @@ impl EmbeddedDB {
             let stored_vec = &index_guard.nodes[node_id as usize].embedding;
             let score = cosine_similarity(&vector, stored_vec);
 
-            results.push(QueryHit {
+            let hit = QueryHit {
+                // For now, use chunk_id as external_id.
+                // If you later store real external IDs in IdMap, plug them here.
                 external_id: chunk_id.to_string(),
                 score,
                 chunk,
                 metadata,
-            });
+            };
+
+            // Keep only the best score per chunk_id
+            match by_chunk.get_mut(&chunk_id) {
+                Some(existing) => {
+                    if score > existing.score {
+                        *existing = hit;
+                    }
+                }
+                None => {
+                    by_chunk.insert(chunk_id, hit);
+                }
+            }
         }
 
+        let mut results: Vec<QueryHit> = by_chunk.into_values().collect();
         results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
         results.truncate(top_k);
 
@@ -222,7 +260,10 @@ impl EmbeddedDB {
         for e in wal_entries {
             let internal_id = {
                 let mut idx = self.index.write().await;
-                idx.insert(e.embedding)
+                // Normalize on recovery as well (idempotent if already normalized).
+                let mut emb = e.embedding.clone();
+                normalize_in_place(&mut emb);
+                idx.insert(emb)
             };
 
             let mut idmap = self.idmap.write().await;

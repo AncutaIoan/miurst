@@ -1,10 +1,10 @@
+use anyhow::Result;
 use rand::{Rng, rng};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
-use anyhow::Result;
 
 // For persistence
-use tokio::io::{AsyncWriteExt, AsyncReadExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 //
 // ──────────────────────────────────────────────────────────
@@ -57,7 +57,9 @@ struct Candidate {
 
 impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.dist.partial_cmp(&self.dist).unwrap()
+        self.dist
+            .partial_cmp(&other.dist)
+            .unwrap_or(Ordering::Equal)
     }
 }
 impl PartialOrd for Candidate {
@@ -153,29 +155,30 @@ impl Graph {
         let mut results = BinaryHeap::new();
 
         let d0 = (self.distance)(query, &self.nodes[start].embedding);
-        let start_cand = Candidate {
+        let entry = Candidate {
             id: start as u32,
             dist: d0,
         };
 
-        candidates.push(start_cand);
-        results.push(start_cand);
+        candidates.push(entry);
+        results.push(entry);
         visited.insert(start as u32);
 
-        while let Some(Candidate { id, .. }) = candidates.pop() {
-            let best = results.peek().unwrap().dist;
+        while let Some(c) = candidates.pop() {
+            let worst = results.peek().unwrap().dist;
 
-            if candidates.peek().map_or(false, |c| c.dist > best) {
+            // If this candidate is worse than the worst in results, we can stop
+            if c.dist > worst {
                 break;
             }
 
-            let id_usize = id as usize;
+            let cid = c.id as usize;
 
-            if level >= self.nodes[id_usize].adj_list.len() {
+            if level >= self.nodes[cid].adj_list.len() {
                 continue;
             }
 
-            for &nbr in &self.nodes[id_usize].adj_list[level] {
+            for &nbr in &self.nodes[cid].adj_list[level] {
                 if visited.insert(nbr) {
                     let d = (self.distance)(query, &self.nodes[nbr as usize].embedding);
                     let c2 = Candidate { id: nbr, dist: d };
@@ -192,7 +195,11 @@ impl Graph {
             }
         }
 
-        results.into_sorted_vec().into_iter().map(|c| c.id).collect()
+        results
+            .into_sorted_vec()
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
     }
 }
 
@@ -250,15 +257,19 @@ impl Graph {
 
 impl Graph {
     fn connect(&mut self, a: usize, b: usize, level: usize) {
-        if level >= self.nodes[a].adj_list.len() {
-            return;
-        }
-        if level >= self.nodes[b].adj_list.len() {
+        if level >= self.nodes[a].adj_list.len() || level >= self.nodes[b].adj_list.len() {
             return;
         }
 
-        self.nodes[a].adj_list[level].push(b as u32);
-        self.nodes[b].adj_list[level].push(a as u32);
+        // dedupe a → b
+        if !self.nodes[a].adj_list[level].contains(&(b as u32)) {
+            self.nodes[a].adj_list[level].push(b as u32);
+        }
+
+        // dedupe b → a
+        if !self.nodes[b].adj_list[level].contains(&(a as u32)) {
+            self.nodes[b].adj_list[level].push(a as u32);
+        }
 
         self.prune(a, level);
         self.prune(b, level);
@@ -267,10 +278,7 @@ impl Graph {
     fn prune(&mut self, node: usize, level: usize) {
         let neigh = self.nodes[node].adj_list[level].clone();
         if neigh.len() > self.m {
-            let pruned = self.select_neighbors(
-                &self.nodes[node].embedding,
-                &neigh,
-            );
+            let pruned = self.select_neighbors(&self.nodes[node].embedding, &neigh);
             self.nodes[node].adj_list[level] = pruned;
         }
     }
@@ -305,7 +313,12 @@ impl Graph {
         }
 
         for layer in (0..=new_level).rev() {
-            let neighbors = self.ef_search(&self.nodes[new_id].embedding, curr, self.ef_construction, layer);
+            let neighbors = self.ef_search(
+                &self.nodes[new_id].embedding,
+                curr,
+                self.ef_construction,
+                layer,
+            );
 
             let selected = self.select_neighbors(&self.nodes[new_id].embedding, &neighbors);
 
@@ -333,14 +346,21 @@ impl Graph {
 
 impl Graph {
     pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<u32> {
-        let mut curr = self.enter_point.unwrap();
+        let enter = match self.enter_point {
+            Some(e) => e,
+            None => return Vec::new(),
+        };
+
+        let mut curr = enter;
 
         for layer in (1..=self.max_level).rev() {
             curr = self.greedy_search(query, curr, layer as usize);
         }
 
-        let results = self.ef_search(query, curr, ef, 0);
-        results.into_iter().take(k).collect()
+        let ef_final = ef.max(k);
+        let res = self.ef_search(query, curr, ef_final, 0);
+
+        res.into_iter().take(k).collect()
     }
 }
 
@@ -413,7 +433,10 @@ impl Graph {
                 adj_list.push(layer);
             }
 
-            nodes.push(Node { embedding, adj_list });
+            nodes.push(Node {
+                embedding,
+                adj_list,
+            });
         }
 
         Ok(Self {
@@ -432,5 +455,14 @@ impl Graph {
 //
 
 pub fn l2(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+    debug_assert_eq!(a.len(), b.len(), "Embedding dimension mismatch!");
+
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum()
 }
+
