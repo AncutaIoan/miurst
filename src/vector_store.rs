@@ -83,7 +83,7 @@ impl VectorDB {
 pub struct EmbeddedDB {
     pub store: VectorDB,
     index: Arc<RwLock<Graph>>,
-    pub id_mapping: Arc<RwLock<Vec<String>>>,
+    id_mapping: Arc<RwLock<Vec<String>>>,
 }
 
 impl EmbeddedDB {

@@ -1,6 +1,5 @@
 mod vector_store;
 mod hnsw;
-mod hnsw_old; // only for benchmarks or legacy tests
 
 use serde_json::json;
 use anyhow::Result;
