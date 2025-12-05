@@ -1,7 +1,8 @@
 use anyhow::Result;
 use rand::{Rng, rng};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 // For persistence
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Debug, Clone)]
 pub struct Node {
     pub embedding: Vec<f32>,
-    pub adj_list: Vec<Vec<u32>>, // <-- optimized adjacency
+    pub adj_list: Vec<Vec<u32>>, // adjacency per level
 }
 
 pub struct Graph {
@@ -35,7 +36,6 @@ impl Graph {
             max_level: -1,
             enter_point: None,
             nodes: Vec::new(),
-
             m,
             ef_construction,
             distance,
@@ -48,6 +48,11 @@ impl Graph {
 //   Candidate PQ
 // ──────────────────────────────────────────────────────────
 //
+//  - candidates: BinaryHeap<Candidate> as a MIN-heap by distance
+//    (we implement Ord so "smaller dist" = "greater")
+//  - results:   BinaryHeap<Reverse<Candidate>> as a MAX-heap by distance
+//    (wrapping flips the ordering, so top = worst)
+//
 
 #[derive(Copy, Clone)]
 struct Candidate {
@@ -57,8 +62,10 @@ struct Candidate {
 
 impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.dist
-            .partial_cmp(&other.dist)
+        // Smaller distance → considered "greater" → BinaryHeap behaves as min-heap.
+        other
+            .dist
+            .partial_cmp(&self.dist)
             .unwrap_or(Ordering::Equal)
     }
 }
@@ -80,6 +87,8 @@ impl Eq for Candidate {}
 // ──────────────────────────────────────────────────────────
 //
 
+const MAX_LEVEL: usize = 32; // safety cap, typical for HNSW
+
 impl Graph {
     pub fn sample_level(&self) -> usize {
         if self.m <= 1 {
@@ -92,8 +101,9 @@ impl Graph {
             r = f32::MIN_POSITIVE;
         }
 
-        let norm = 1.0 / (self.m as f32).ln();
-        (-r.ln() * norm).floor() as usize
+        let norm = 1.0 / (self.m as f32).ln(); // λ = 1 / ln(M)
+        let lvl = (-r.ln() * norm).floor() as usize;
+        lvl.min(MAX_LEVEL)
     }
 }
 
@@ -112,11 +122,14 @@ impl Graph {
         let mut current = start;
 
         loop {
-            let mut changed = false;
-
             if level >= self.nodes[current].adj_list.len() {
                 break;
             }
+
+            // distance to current only once per iteration
+            let mut best = current;
+            let mut best_dist = (self.distance)(query, &self.nodes[current].embedding);
+            let mut changed = false;
 
             for &nbr in &self.nodes[current].adj_list[level] {
                 let nbr = nbr as usize;
@@ -124,11 +137,10 @@ impl Graph {
                     continue;
                 }
 
-                let dc = (self.distance)(query, &self.nodes[current].embedding);
-                let dn = (self.distance)(query, &self.nodes[nbr].embedding);
-
-                if dn < dc {
-                    current = nbr;
+                let d = (self.distance)(query, &self.nodes[nbr].embedding);
+                if d < best_dist {
+                    best = nbr;
+                    best_dist = d;
                     changed = true;
                 }
             }
@@ -136,6 +148,8 @@ impl Graph {
             if !changed {
                 break;
             }
+
+            current = best;
         }
 
         current
@@ -144,15 +158,26 @@ impl Graph {
 
 //
 // ──────────────────────────────────────────────────────────
-//   EF-Search
+//   EF-Search (bottom layer)
 // ──────────────────────────────────────────────────────────
 //
 
 impl Graph {
     fn ef_search(&self, query: &[f32], start: usize, ef: usize, level: usize) -> Vec<u32> {
-        let mut visited = HashSet::new();
-        let mut candidates = BinaryHeap::new();
-        let mut results = BinaryHeap::new();
+        if ef == 0 {
+            return Vec::new();
+        }
+
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+
+        // Much faster than HashSet<u32> for dense IDs [0..n)
+        let mut visited = vec![false; n];
+
+        let mut candidates: BinaryHeap<Candidate> = BinaryHeap::new(); // min-heap
+        let mut results: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new(); // max-heap
 
         let d0 = (self.distance)(query, &self.nodes[start].embedding);
         let entry = Candidate {
@@ -161,44 +186,54 @@ impl Graph {
         };
 
         candidates.push(entry);
-        results.push(entry);
-        visited.insert(start as u32);
+        results.push(Reverse(entry));
+        visited[start] = true;
 
-        while let Some(c) = candidates.pop() {
-            let worst = results.peek().unwrap().dist;
+        while let Some(current) = candidates.pop() {
+            let worst = results.peek().unwrap().0.dist;
 
-            // If this candidate is worse than the worst in results, we can stop
-            if c.dist > worst {
+            // If the best candidate is worse than the worst result
+            // AND we already have ef results, we can stop.
+            if current.dist > worst && results.len() >= ef {
                 break;
             }
 
-            let cid = c.id as usize;
+            let cid = current.id as usize;
 
             if level >= self.nodes[cid].adj_list.len() {
                 continue;
             }
 
             for &nbr in &self.nodes[cid].adj_list[level] {
-                if visited.insert(nbr) {
-                    let d = (self.distance)(query, &self.nodes[nbr as usize].embedding);
-                    let c2 = Candidate { id: nbr, dist: d };
+                let nidx = nbr as usize;
+                if nidx >= n {
+                    continue;
+                }
+                if visited[nidx] {
+                    continue;
+                }
+                visited[nidx] = true;
 
-                    if results.len() < ef {
-                        results.push(c2);
-                        candidates.push(c2);
-                    } else if d < results.peek().unwrap().dist {
-                        results.pop();
-                        results.push(c2);
-                        candidates.push(c2);
-                    }
+                let d = (self.distance)(query, &self.nodes[nidx].embedding);
+                let cand = Candidate { id: nbr, dist: d };
+
+                if results.len() < ef {
+                    results.push(Reverse(cand));
+                    candidates.push(cand);
+                } else if d < results.peek().unwrap().0.dist {
+                    // better than current worst; replace worst
+                    results.pop();
+                    results.push(Reverse(cand));
+                    candidates.push(cand);
                 }
             }
         }
 
+        // Extract candidates sorted by distance ascending
         results
             .into_sorted_vec()
             .into_iter()
-            .map(|c| c.id)
+            .map(|Reverse(c)| c.id)
             .collect()
     }
 }
@@ -211,6 +246,7 @@ impl Graph {
 
 impl Graph {
     fn select_neighbors(&self, query: &[f32], candidates: &[u32]) -> Vec<u32> {
+        // (id, dist(query, id)) sorted by dist
         let mut sorted: Vec<(u32, f32)> = candidates
             .iter()
             .map(|&id| {
@@ -251,7 +287,7 @@ impl Graph {
 
 //
 // ──────────────────────────────────────────────────────────
-//   Connect
+//   Connect + Prune
 // ──────────────────────────────────────────────────────────
 //
 
@@ -300,6 +336,7 @@ impl Graph {
             adj_list: vec![Vec::new(); new_level + 1],
         });
 
+        // First node
         if self.enter_point.is_none() {
             self.enter_point = Some(new_id);
             self.max_level = new_level as i32;
@@ -308,10 +345,12 @@ impl Graph {
 
         let mut curr = self.enter_point.unwrap();
 
+        // descend from top to new_level+1 using greedy search
         for layer in ((new_level + 1)..=self.max_level as usize).rev() {
             curr = self.greedy_search(&self.nodes[new_id].embedding, curr, layer);
         }
 
+        // connect on levels [0..=new_level]
         for layer in (0..=new_level).rev() {
             let neighbors = self.ef_search(
                 &self.nodes[new_id].embedding,
@@ -320,7 +359,14 @@ impl Graph {
                 layer,
             );
 
+            if neighbors.is_empty() {
+                continue;
+            }
+
             let selected = self.select_neighbors(&self.nodes[new_id].embedding, &neighbors);
+            if selected.is_empty() {
+                continue;
+            }
 
             for &nbr in &selected {
                 self.connect(new_id, nbr as usize, layer);
@@ -350,6 +396,10 @@ impl Graph {
             Some(e) => e,
             None => return Vec::new(),
         };
+
+        if k == 0 {
+            return Vec::new();
+        }
 
         let mut curr = enter;
 
@@ -465,4 +515,3 @@ pub fn l2(a: &[f32], b: &[f32]) -> f32 {
         })
         .sum()
 }
-
