@@ -19,7 +19,9 @@ fn new_temp_db() -> EmbeddedDB {
         16,
         64,
         "bench_chunks.db",
-        "bench_meta.db"
+        "bench_meta.db",
+        "bench_wal.log",
+
     ).expect("failed to create EmbeddedDB")
 }
 

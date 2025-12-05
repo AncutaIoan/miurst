@@ -378,4 +378,8 @@ impl PageStoreRO {
         Ok(body.to_vec())
     }
 
+    pub fn get_num_pages(&self) -> u32 {
+        self.num_pages
+    }
+
 }

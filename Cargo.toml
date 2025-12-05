@@ -27,3 +27,8 @@ harness = false
 [[bench]]
 name = "pagestore_bench"
 harness = false
+
+
+[[bench]]
+name = "db_perf"
+harness = false
