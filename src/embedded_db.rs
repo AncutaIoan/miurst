@@ -1,70 +1,58 @@
 use anyhow::Result;
 use serde_json::Value;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::hnsw::{Graph, l2};
 use crate::chunkstore::ChunkStore;
-use crate::metastore::{MetaStore, MetaRecord};
+use crate::hnsw::{l2, Graph};
 use crate::idmap::{IdMap, MappingEntry};
-
-// NEW: paged index save/load
 use crate::index_builder::save_graph_paged;
 use crate::index_loader::load_graph_paged;
+use crate::metastore::{MetaRecord, MetaStore};
+use crate::wal::{Wal, WalEntry};
 
 /// One query result row.
 #[derive(Debug, Clone)]
 pub struct QueryHit {
-    /// External ID you expose (right now we use chunk_id as string).
     pub external_id: String,
-    /// Cosine similarity between query embedding and stored vector.
     pub score: f32,
-    /// Original text chunk.
     pub chunk: String,
-    /// Arbitrary JSON-like metadata.
     pub metadata: Value,
 }
 
-/// High-level embedded DB: HNSW + chunk store + metadata + id mapping.
-///
-/// Persistence model:
-/// - ChunkStore & MetaStore are append-only and flushed on each insert.
-/// - HNSW graph is periodically snapshotted using a paged index file (index.db)
-///   via save_graph_paged (atomic tmp -> rename).
-/// - IdMap is stored as MessagePack (idmap.msgpack).
+/// High-level embedded DB: HNSW + chunk store + metadata + id mapping + WAL.
 pub struct EmbeddedDB {
-    /// HNSW vector index (in-memory)
     pub index: Arc<RwLock<Graph>>,
 
-    /// Persistent stores
     pub chunks: Arc<RwLock<ChunkStore>>,
     pub meta: Arc<RwLock<MetaStore>>,
     pub idmap: Arc<RwLock<IdMap>>,
+
+    /// Write-ahead log for crash recovery
+    pub wal: Arc<RwLock<Wal>>,
 }
 
 impl EmbeddedDB {
-    /// Create a new DB instance.
-    ///
-    /// `chunk_path` and `meta_path` are the on-disk files for text chunks
-    /// and metadata respectively. The HNSW index and IdMap will be persisted
-    /// via `save_all(dir)` / `load_all(dir)` into:
-    ///
-    /// - `<dir>/index.db`      (paged HNSW snapshot)
-    /// - `<dir>/idmap.msgpack` (MessagePack mapping)
-    pub fn new(m: usize, ef: usize, chunk_path: &str, meta_path: &str) -> Result<Self> {
+    pub fn new(
+        m: usize,
+        ef: usize,
+        chunk_path: &str,
+        meta_path: &str,
+        wal_path: &str,
+    ) -> Result<Self> {
         Ok(Self {
             index: Arc::new(RwLock::new(Graph::new(m, ef, l2))),
             chunks: Arc::new(RwLock::new(ChunkStore::open(chunk_path)?)),
             meta: Arc::new(RwLock::new(MetaStore::open(meta_path)?)),
             idmap: Arc::new(RwLock::new(IdMap::new())),
+            wal: Arc::new(RwLock::new(Wal::open(wal_path)?)),
         })
     }
 
-    /// Insert a new text chunk + embedding + metadata.
-    ///
-    /// Embedding is done at service level (RAG layer) and passed in here.
-    /// Returns an external UUID that you *could* expose to the caller.
+    /// Insert a new item (embedding + text + metadata).
+    /// WAL-first ensures crash safety.
     pub async fn insert(
         &self,
         embedding: Vec<f32>,
@@ -73,24 +61,36 @@ impl EmbeddedDB {
     ) -> Result<String> {
         let external_id = Uuid::new_v4().to_string();
 
-        // 1) Store chunk text
+        // 1) Persist chunk
         let chunk_id = {
             let mut cs = self.chunks.write().await;
             cs.insert(&text_chunk)?
         };
 
-        // 2) Store metadata as MetaRecord via MessagePack
-        let meta_record = MetaRecord { data: metadata };
+        // 2) Persist metadata
         let meta_id = {
             let mut ms = self.meta.write().await;
-            ms.insert(meta_record)?
+            ms.insert(MetaRecord { data: metadata.clone() })?
         };
 
-        // 3) Insert vector into HNSW (in-memory)
-        let mut index = self.index.write().await;
-        let internal_id = index.insert(embedding);
+        // 3) WAL BEFORE touching HNSW
+        {
+            let mut wal = self.wal.write().await;
+            wal.append(&WalEntry {
+                embedding: embedding.clone(),
+                chunk_id,
+                meta_id,
+                external_id: external_id.clone(),
+            })?;
+        }
 
-        // 4) Map internal node id → {chunk_id, meta_id}
+        // 4) Apply to in-memory HNSW
+        let internal_id = {
+            let mut idx = self.index.write().await;
+            idx.insert(embedding)
+        };
+
+        // 5) Update IdMap
         {
             let mut idmap = self.idmap.write().await;
             idmap.set(internal_id, chunk_id, meta_id);
@@ -99,9 +99,6 @@ impl EmbeddedDB {
         Ok(external_id)
     }
 
-    /// Query nearest chunks by embedding.
-    ///
-    /// Returns top_k hits sorted by cosine similarity (best first).
     pub async fn query(
         &self,
         vector: Vec<f32>,
@@ -109,28 +106,24 @@ impl EmbeddedDB {
         ef: usize,
     ) -> Result<Vec<QueryHit>> {
         let index_guard = self.index.read().await;
-
         if index_guard.enter_point.is_none() {
             return Ok(vec![]);
         }
 
-        // HNSW search returns internal node IDs (u32 or usize depending on your Graph)
         let internal_ids = index_guard.search(&vector, top_k, ef);
-
-        let mut results = Vec::with_capacity(internal_ids.len());
+        let mut results = Vec::new();
 
         for node_id in internal_ids {
-            // Take a snapshot of the mapping entry so we don't hold the lock across I/O.
-            let entry_opt = {
-                let idmap = self.idmap.read().await;
-                idmap.get(node_id as usize).cloned()
+            let entry = {
+                let map = self.idmap.read().await;
+                map.get(node_id as usize).cloned()
             };
 
-            let Some(MappingEntry { chunk_id, meta_id }) = entry_opt else {
+            let Some(MappingEntry { chunk_id, meta_id }) = entry else {
                 continue;
             };
 
-            let chunk_text = {
+            let chunk = {
                 let mut cs = self.chunks.write().await;
                 cs.get(chunk_id)?
             };
@@ -140,88 +133,111 @@ impl EmbeddedDB {
                 ms.get(meta_id)?.data
             };
 
-            // Compute cosine similarity against stored embedding
             let stored_vec = &index_guard.nodes[node_id as usize].embedding;
             let score = cosine_similarity(&vector, stored_vec);
 
             results.push(QueryHit {
                 external_id: chunk_id.to_string(),
                 score,
-                chunk: chunk_text,
+                chunk,
                 metadata,
             });
         }
 
-        // Sort best → worst
         results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
         results.truncate(top_k);
 
         Ok(results)
     }
 
-    /// Snapshot current index + idmap using the **paged** writer.
-    ///
-    /// Writes:
-    /// - `<dir>/index.db`      via `save_graph_paged` (tmp + rename, CRC, paged layout)
-    /// - `<dir>/idmap.msgpack` via MessagePack
-    ///
-    /// ChunkStore and MetaStore are already persisted incrementally on insert.
+    /// Save snapshot:
+    /// - HNSW → paged file
+    /// - IdMap → MessagePack
+    /// - TRUNCATE WAL
     pub async fn save_all(&self, dir: &str) -> Result<()> {
         tokio::fs::create_dir_all(dir).await.ok();
 
         let index_path = format!("{}/index.db", dir);
         let idmap_path = format!("{}/idmap.msgpack", dir);
 
-        // HNSW: paged, crash-safe snapshot
+        // HNSW snapshot
         {
-            let index = self.index.read().await;
-            // sync function, but fine in a small CLI/service; you can
-            // swap to spawn_blocking later if needed.
-            save_graph_paged(&index, &index_path)?;
+            let idx = self.index.read().await;
+            save_graph_paged(&idx, &index_path)?;
         }
 
-        // IdMap: MessagePack
+        // IdMap snapshot
         {
-            let idmap = self.idmap.read().await;
-            idmap.save(&idmap_path)?;
+            let map = self.idmap.read().await;
+            map.save(&idmap_path)?;
+        }
+
+        // WAL is no longer needed after full snapshot → truncate
+        {
+            let mut wal = self.wal.write().await;
+            wal.truncate()?;
         }
 
         Ok(())
     }
 
-    /// Load index + idmap snapshot from `<dir>`.
+    /// Load snapshot if present AND replay WAL.
     ///
-    /// Uses `load_graph_paged` to rebuild the in-memory Graph from the paged file.
-    /// Assumes ChunkStore and MetaStore were already opened pointing to the
-    /// correct files (you pass them to `new()`).
+    /// Handles three cases:
+    /// 1. First run (no snapshot, maybe empty WAL) → no-op or WAL-only.
+    /// 2. Crash-before-snapshot → snapshot missing, replay WAL only.
+    /// 3. Normal recovery → load snapshot, then apply WAL deltas.
     pub async fn load_all(&self, dir: &str) -> Result<()> {
         let index_path = format!("{}/index.db", dir);
         let idmap_path = format!("{}/idmap.msgpack", dir);
 
-        // Load paged index into an in-memory Graph
-        let loaded_graph = load_graph_paged(&index_path)?;
-        {
-            let mut index = self.index.write().await;
-            *index = loaded_graph;
+        let has_index = Path::new(&index_path).exists();
+        let has_idmap = Path::new(&idmap_path).exists();
+
+        // Only attempt snapshot load if both pieces exist
+        if has_index && has_idmap {
+            // Load paged index
+            {
+                let mut idx = self.index.write().await;
+                *idx = load_graph_paged(&index_path)?;
+            }
+
+            // Load idmap
+            {
+                let mut map = self.idmap.write().await;
+                *map = IdMap::load(&idmap_path)?;
+            }
         }
 
-        // Load IdMap
-        let loaded_map = IdMap::load(&idmap_path)?;
-        {
+        // --- WAL Recovery ---
+        let wal_entries = {
+            let mut wal = self.wal.write().await;
+            wal.replay()?
+        };
+
+        if wal_entries.is_empty() {
+            return Ok(());
+        }
+
+        for e in wal_entries {
+            let internal_id = {
+                let mut idx = self.index.write().await;
+                idx.insert(e.embedding)
+            };
+
             let mut idmap = self.idmap.write().await;
-            *idmap = loaded_map;
+            idmap.set(internal_id, e.chunk_id, e.meta_id);
         }
 
         Ok(())
     }
 }
 
-/// Cosine similarity util (you can move this to a shared module if you want).
+/// Cosine similarity utility
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-
     if na == 0.0 || nb == 0.0 {
         0.0
     } else {

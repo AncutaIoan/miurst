@@ -2,42 +2,44 @@ use anyhow::Result;
 use serde_json::json;
 use miurst::embedded_db::EmbeddedDB;
 
-/// Fake embedder used only for demo.
-/// Replace with your service-level embedding.
+/// Fake embedder used only for demonstration.
+/// Replace this with your real embedding model in your RAG service.
 fn fake_embed(text: &str) -> Vec<f32> {
     let mut v: Vec<f32> = text
         .bytes()
         .map(|b| b as f32 / 255.0)
         .collect();
+
     v.resize(32, 0.0);
     v
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    println!("Miurst Example: Insert + Query + Load Snapshot\n");
+    println!("Miurst Example: Insert + Query + Snapshot + WAL Recovery\n");
 
     //
-    // Initialize DB
+    // INITIALIZE DB WITH WAL
     //
     let db = EmbeddedDB::new(
-        16,
-        64,
-        "chunks.db",
-        "metadata.db",
+        16,              // HNSW M
+        64,              // ef_construction
+        "chunks.db",     // chunk store file
+        "metadata.db",   // metadata store file
+        "wal.log",       // NEW: write-ahead log
     )?;
 
     //
-    // LOAD SNAPSHOT IF EXISTS
+    // LOAD SNAPSHOT + REPLAY WAL IF THEY EXIST
     //
     let snapshot_dir = "snapshot";
 
     if std::path::Path::new(snapshot_dir).exists() {
-        println!("Loading snapshot...");
+        println!("Loading snapshot + WAL recovery...");
         db.load_all(snapshot_dir).await?;
-        println!("Snapshot loaded.\n");
+        println!("Snapshot + WAL loaded.\n");
     } else {
-        println!("No existing snapshot found.\n");
+        println!("No snapshot found. Starting fresh.\n");
     }
 
     //
@@ -61,7 +63,7 @@ async fn main() -> Result<()> {
         });
 
         let external_id = db.insert(embedding, text.to_string(), metadata).await?;
-        println!("Inserted: \"{}\"  (id = {})", text, external_id);
+        println!("Inserted: \"{}\"  (external_id = {})", text, external_id);
     }
 
     //
@@ -83,11 +85,11 @@ async fn main() -> Result<()> {
     }
 
     //
-    // SAVE SNAPSHOT
+    // SAVE SNAPSHOT (atomic) + TRUNCATE WAL
     //
     println!("Saving DB snapshot...");
     db.save_all(snapshot_dir).await?;
-    println!("Saved to snapshot/ folder.");
+    println!("Snapshot saved. WAL truncated.\n");
 
     Ok(())
 }
