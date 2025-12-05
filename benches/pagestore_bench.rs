@@ -1,64 +1,63 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use miurst::pagestore::PageStore;
-use miurst::format::PAGE_SIZE;
-use rand::{Rng, SeedableRng};
-use rand::rngs::StdRng;
-use std::fs;
+use miurst::format::{PAGE_SIZE};
+use rand::{rng, Rng};
+use std::time::Duration;
 
-const N_PAGES: u32 = 50_000; // 50k pages → ~200MB test file
+fn random_page() -> Vec<u8> {
+    let mut rng = rng();
+    (0..PAGE_SIZE - 8)
+        .map(|_| rng.random::<u8>())
+        .collect()
+}
 
 fn bench_write_pages(c: &mut Criterion) {
+    let mut store = PageStore::create("bench_pages.db", 50_000).unwrap();
+
     c.bench_function("pagestore write 50k pages", |b| {
         b.iter(|| {
-            let path = "bench_pagestore.db";
-            let mut store = PageStore::create(path, N_PAGES).unwrap();
-
-            let mut rng = StdRng::seed_from_u64(98765);
-
-            let body_len = PAGE_SIZE - 8;
-            let mut body = vec![0u8; body_len];
-
-            for pid in 0..N_PAGES {
-                // Fill body with random bytes
-                rng.fill(&mut body[..100]); // only mutate first 100 bytes for speed
+            for pid in 0..50_000u32 {
+                let body = random_page();
                 store.write_page_body(pid, &body).unwrap();
             }
-
-            store.flush().unwrap();
-
-            // delete
-            let _ = fs::remove_file(path);
         });
     });
 }
 
 fn bench_read_pages(c: &mut Criterion) {
+    let mut store = PageStore::create("bench_pages_read.db", 50_000).unwrap();
+
+    // Prewrite pages
+    for pid in 0..50_000u32 {
+        let body = random_page();
+        store.write_page_body(pid, &body).unwrap();
+    }
+    store.flush().unwrap();
+
+    let ro = miurst::pagestore::PageStoreRO::open("bench_pages_read.db").unwrap();
+
     c.bench_function("pagestore read 50k pages", |b| {
         b.iter(|| {
-            let path = "bench_pagestore_read.db";
-            let mut store = PageStore::create(path, N_PAGES).unwrap();
-
-            let mut rng = StdRng::seed_from_u64(777);
-
-            // Pre-write some data
-            let mut body = vec![0u8; PAGE_SIZE - 8];
-            for pid in 0..N_PAGES {
-                rng.fill(&mut body[..100]);
-                store.write_page_body(pid, &body).unwrap();
+            for pid in 0..50_000u32 {
+                let _ = ro.page_body(pid).unwrap();
             }
-            store.flush().unwrap();
-
-            // Benchmark reading
-            let store_ro = miurst::pagestore::PageStoreRO::open(path).unwrap();
-            for pid in 0..N_PAGES {
-                let _ = store_ro.read_page_body(pid).unwrap();
-            }
-
-            // delete
-            let _ = fs::remove_file(path);
         });
     });
 }
 
-criterion_group!(benches, bench_write_pages, bench_read_pages);
+fn configure_criterion() -> Criterion {
+    Criterion::default()
+        .sample_size(10)
+        .measurement_time(Duration::from_secs(15))
+}
+
+
+criterion_group! {
+    name = benches;
+    config = configure_criterion();
+    targets =
+        bench_write_pages,
+        bench_read_pages
+}
+
 criterion_main!(benches);
