@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::chunkstore::ChunkStore;
-use crate::hnsw::{l2, Graph};
+use crate::hnsw::{l2, Graph, SearchScratch};
 use crate::idmap::{IdMap, MappingEntry};
 use crate::index_builder::save_graph_paged;
 use crate::index_loader::load_graph_paged;
@@ -131,7 +131,8 @@ impl EmbeddedDB {
             return Ok(vec![]);
         }
 
-        let internal_ids = index_guard.search(&vector, top_k, ef);
+        let mut scratch = SearchScratch::new(index_guard.nodes.len());
+        let internal_ids = index_guard.search_with_scratch(&vector, top_k, ef, &mut scratch);
 
         // Deduplicate by chunk_id so we don’t return the same chunk multiple times.
         let mut by_chunk: HashMap<_, QueryHit> = HashMap::new();
