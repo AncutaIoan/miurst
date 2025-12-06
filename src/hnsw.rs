@@ -48,11 +48,6 @@ impl Graph {
 //   Candidate PQ
 // ──────────────────────────────────────────────────────────
 //
-//  - candidates: BinaryHeap<Candidate> as a MIN-heap by distance
-//    (we implement Ord so "smaller dist" = "greater")
-//  - results:   BinaryHeap<Reverse<Candidate>> as a MAX-heap by distance
-//    (wrapping flips the ordering, so top = worst)
-//
 
 #[derive(Copy, Clone)]
 struct Candidate {
@@ -343,11 +338,10 @@ impl Graph {
             }
         }
 
-        // results is a max-heap via Reverse, we want IDs sorted by distance ascending
-        results
-            .iter()
-            .map(|Reverse(c)| c.id)
-            .collect()
+        // Return sorted by distance ascending (like original ef_search).
+        let mut v: Vec<Candidate> = results.iter().map(|Reverse(c)| *c).collect();
+        v.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(Ordering::Equal));
+        v.into_iter().map(|c| c.id).collect()
     }
 }
 
@@ -433,7 +427,7 @@ impl Graph {
 
 //
 // ──────────────────────────────────────────────────────────
-//   INSERT
+//   INSERT (now uses scratch-based EF search)
 // ──────────────────────────────────────────────────────────
 //
 
@@ -461,13 +455,17 @@ impl Graph {
             curr = self.greedy_search(&self.nodes[new_id].embedding, curr, layer);
         }
 
+        // Reusable scratch for this insertion (avoids reallocating per layer)
+        let mut scratch = SearchScratch::new(self.nodes.len());
+
         // connect on levels [0..=new_level]
         for layer in (0..=new_level).rev() {
-            let neighbors = self.ef_search(
+            let neighbors = self.ef_search_with_scratch(
                 &self.nodes[new_id].embedding,
                 curr,
                 self.ef_construction,
                 layer,
+                &mut scratch,
             );
 
             if neighbors.is_empty() {
@@ -619,6 +617,7 @@ impl Graph {
             max_level,
             enter_point,
             nodes,
+            // these should match what you used at build-time
             m: 16,
             ef_construction: 64,
             distance,
@@ -638,7 +637,7 @@ use std::sync::Once;
 use std::arch::x86_64::{
     _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
     _mm256_hadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
-    _mm256_sub_ps, _mm256_storeu_ps,
+    _mm256_sub_ps,
     _mm_add_ps, _mm_hadd_ps, _mm_loadu_ps, _mm_mul_ps,
     _mm_setzero_ps, _mm_storeu_ps, _mm_sub_ps,
 };
@@ -670,7 +669,7 @@ fn init_l2_impl() {
     }
 }
 
-/// Public L2 - this is what Graph uses.
+/// Public L2 - this is what Graph can use.
 #[inline]
 pub fn l2(a: &[f32], b: &[f32]) -> f32 {
     INIT_L2.call_once(init_l2_impl);
@@ -726,7 +725,6 @@ unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
     let low  = _mm256_castps256_ps128(x);
     let high = _mm256_extractf128_ps::<1>(x);
     let total = _mm_add_ps(low, high);
-
 
     let mut tmp = [0.0f32; 4];
     _mm_storeu_ps(tmp.as_mut_ptr(), total);
