@@ -83,6 +83,40 @@ impl Eq for Candidate {}
 
 //
 // ──────────────────────────────────────────────────────────
+//   SearchScratch (reusable buffers for search)
+// ──────────────────────────────────────────────────────────
+//
+
+pub struct SearchScratch {
+    // 0 = not visited, 1 = visited
+    pub visited: Vec<u8>,
+    pub candidates: BinaryHeap<Candidate>,
+    pub results: BinaryHeap<Reverse<Candidate>>,
+}
+
+impl SearchScratch {
+    pub fn new(num_nodes: usize) -> Self {
+        Self {
+            visited: vec![0u8; num_nodes],
+            candidates: BinaryHeap::new(),
+            results: BinaryHeap::new(),
+        }
+    }
+
+    pub fn reset(&mut self, num_nodes: usize) {
+        if self.visited.len() < num_nodes {
+            self.visited.resize(num_nodes, 0);
+        } else {
+            // reuse buffer
+            self.visited.fill(0);
+        }
+        self.candidates.clear();
+        self.results.clear();
+    }
+}
+
+//
+// ──────────────────────────────────────────────────────────
 //   Level Sampler
 // ──────────────────────────────────────────────────────────
 //
@@ -158,11 +192,12 @@ impl Graph {
 
 //
 // ──────────────────────────────────────────────────────────
-//   EF-Search (bottom layer)
+//   EF-Search (bottom layer) + scratch-based version
 // ──────────────────────────────────────────────────────────
 //
 
 impl Graph {
+    /// Original version (kept for completeness, no longer used by `search`).
     fn ef_search(&self, query: &[f32], start: usize, ef: usize, level: usize) -> Vec<u32> {
         if ef == 0 {
             return Vec::new();
@@ -236,6 +271,84 @@ impl Graph {
             .map(|Reverse(c)| c.id)
             .collect()
     }
+
+    /// Optimized EF-search using a reusable SearchScratch.
+    fn ef_search_with_scratch(
+        &self,
+        query: &[f32],
+        start: usize,
+        ef: usize,
+        level: usize,
+        scratch: &mut SearchScratch,
+    ) -> Vec<u32> {
+        if ef == 0 {
+            return Vec::new();
+        }
+
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+
+        scratch.reset(n);
+
+        let visited = &mut scratch.visited;
+        let candidates = &mut scratch.candidates;
+        let results = &mut scratch.results;
+
+        let d0 = (self.distance)(query, &self.nodes[start].embedding);
+        let entry = Candidate {
+            id: start as u32,
+            dist: d0,
+        };
+
+        candidates.push(entry);
+        results.push(Reverse(entry));
+        visited[start] = 1;
+
+        while let Some(current) = candidates.pop() {
+            let worst = results.peek().unwrap().0.dist;
+
+            if current.dist > worst && results.len() >= ef {
+                break;
+            }
+
+            let cid = current.id as usize;
+
+            if level >= self.nodes[cid].adj_list.len() {
+                continue;
+            }
+
+            for &nbr in &self.nodes[cid].adj_list[level] {
+                let idx = nbr as usize;
+                if idx >= n {
+                    continue;
+                }
+                if visited[idx] != 0 {
+                    continue;
+                }
+                visited[idx] = 1;
+
+                let d = (self.distance)(query, &self.nodes[idx].embedding);
+                let cand = Candidate { id: nbr, dist: d };
+
+                if results.len() < ef {
+                    results.push(Reverse(cand));
+                    candidates.push(cand);
+                } else if d < results.peek().unwrap().0.dist {
+                    results.pop();
+                    results.push(Reverse(cand));
+                    candidates.push(cand);
+                }
+            }
+        }
+
+        // results is a max-heap via Reverse, we want IDs sorted by distance ascending
+        results
+            .iter()
+            .map(|Reverse(c)| c.id)
+            .collect()
+    }
 }
 
 //
@@ -247,17 +360,15 @@ impl Graph {
 impl Graph {
     fn select_neighbors(&self, query: &[f32], candidates: &[u32]) -> Vec<u32> {
         // (id, dist(query, id)) sorted by dist
-        let mut sorted: Vec<(u32, f32)> = candidates
-            .iter()
-            .map(|&id| {
-                let dist = (self.distance)(query, &self.nodes[id as usize].embedding);
-                (id, dist)
-            })
-            .collect();
+        let mut sorted: Vec<(u32, f32)> = Vec::with_capacity(candidates.len());
+        for &id in candidates {
+            let dist = (self.distance)(query, &self.nodes[id as usize].embedding);
+            sorted.push((id, dist));
+        }
 
-        sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
 
-        let mut selected = Vec::new();
+        let mut selected = Vec::with_capacity(self.m);
 
         for (id, dist) in sorted {
             let mut good = true;
@@ -333,7 +444,7 @@ impl Graph {
 
         self.nodes.push(Node {
             embedding,
-            adj_list: vec![Vec::new(); new_level + 1],
+            adj_list: (0..=new_level).map(|_| Vec::with_capacity(self.m)).collect(),
         });
 
         // First node
@@ -391,7 +502,14 @@ impl Graph {
 //
 
 impl Graph {
-    pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<u32> {
+    /// Optimized search that uses a reusable SearchScratch.
+    pub fn search_with_scratch(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        scratch: &mut SearchScratch,
+    ) -> Vec<u32> {
         let enter = match self.enter_point {
             Some(e) => e,
             None => return Vec::new(),
@@ -408,9 +526,17 @@ impl Graph {
         }
 
         let ef_final = ef.max(k);
-        let res = self.ef_search(query, curr, ef_final, 0);
+        let res = self.ef_search_with_scratch(query, curr, ef_final, 0, scratch);
 
         res.into_iter().take(k).collect()
+    }
+
+    /// Backwards-compatible search API.
+    /// This still allocates a fresh scratch per call,
+    /// but you can get zero-alloc behavior by using `search_with_scratch`.
+    pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<u32> {
+        let mut scratch = SearchScratch::new(self.nodes.len());
+        self.search_with_scratch(query, k, ef, &mut scratch)
     }
 }
 
@@ -501,10 +627,59 @@ impl Graph {
 }
 
 //
-// l2 distance helper (exported)
+// ──────────────────────────────────────────────────────────
+//   Distance helpers (SIMD with one-time dispatch)
+// ──────────────────────────────────────────────────────────
 //
 
+use std::sync::Once;
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
+    _mm256_hadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps,
+    _mm256_sub_ps, _mm256_storeu_ps,
+    _mm_add_ps, _mm_hadd_ps, _mm_loadu_ps, _mm_mul_ps,
+    _mm_setzero_ps, _mm_storeu_ps, _mm_sub_ps,
+};
+
+// One-time init for SIMD dispatch.
+static INIT_L2: Once = Once::new();
+
+// Function pointer to the final selected implementation.
+static mut L2_IMPL: fn(&[f32], &[f32]) -> f32 = l2_scalar;
+
+/// Initialize L2 implementation once.
+fn init_l2_impl() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if is_x86_feature_detected!("avx2") {
+            L2_IMPL = |a, b| unsafe { l2_avx2(a, b) };
+            return;
+        }
+        if is_x86_feature_detected!("sse2") {
+            L2_IMPL = |a, b| unsafe { l2_sse2(a, b) };
+            return;
+        }
+        L2_IMPL = l2_scalar;
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        L2_IMPL = l2_scalar;
+    }
+}
+
+/// Public L2 - this is what Graph uses.
+#[inline]
 pub fn l2(a: &[f32], b: &[f32]) -> f32 {
+    INIT_L2.call_once(init_l2_impl);
+    unsafe { (L2_IMPL)(a, b) }
+}
+
+/// Pure portable scalar L2.
+#[inline]
+fn l2_scalar(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "Embedding dimension mismatch!");
 
     a.iter()
@@ -514,4 +689,114 @@ pub fn l2(a: &[f32], b: &[f32]) -> f32 {
             d * d
         })
         .sum()
+}
+
+//
+// ──────────────────────────────────────────────────────────
+//   AVX2 version (8 floats at once)
+// ──────────────────────────────────────────────────────────
+//
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "Embedding dimension mismatch!");
+
+    let len = a.len();
+    let mut i = 0;
+
+    let mut sum_vec = _mm256_setzero_ps();
+
+    while i + 8 <= len {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+
+        let d = _mm256_sub_ps(va, vb);
+        let sq = _mm256_mul_ps(d, d);
+
+        sum_vec = _mm256_add_ps(sum_vec, sq);
+
+        i += 8;
+    }
+
+    // horizontal sum of 8 lanes
+    let x = _mm256_hadd_ps(sum_vec, sum_vec);
+    let x = _mm256_hadd_ps(x, x);
+
+    let low  = _mm256_castps256_ps128(x);
+    let high = _mm256_extractf128_ps::<1>(x);
+    let total = _mm_add_ps(low, high);
+
+
+    let mut tmp = [0.0f32; 4];
+    _mm_storeu_ps(tmp.as_mut_ptr(), total);
+
+    let mut sum = tmp[0];
+
+    // tail
+    while i < len {
+        let d = a[i] - b[i];
+        sum += d * d;
+        i += 1;
+    }
+
+    sum
+}
+
+//
+// ──────────────────────────────────────────────────────────
+//   SSE2 version (4 floats at once)
+// ──────────────────────────────────────────────────────────
+//
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn l2_sse2(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "Embedding dimension mismatch!");
+
+    let len = a.len();
+    let mut i = 0;
+
+    let mut sum_vec = _mm_setzero_ps();
+
+    while i + 4 <= len {
+        let va = _mm_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm_loadu_ps(b.as_ptr().add(i));
+
+        let d = _mm_sub_ps(va, vb);
+        let sq = _mm_mul_ps(d, d);
+
+        sum_vec = _mm_add_ps(sum_vec, sq);
+
+        i += 4;
+    }
+
+    // horizontal sum of 4 lanes
+    let x = _mm_hadd_ps(sum_vec, sum_vec);
+    let x = _mm_hadd_ps(x, x);
+
+    let mut tmp = [0.0f32; 4];
+    _mm_storeu_ps(tmp.as_mut_ptr(), x);
+
+    let mut sum = tmp[0];
+
+    // tail
+    while i < len {
+        let d = a[i] - b[i];
+        sum += d * d;
+        i += 1;
+    }
+
+    sum
+}
+
+/// Cosine distance on normalized embeddings: lower = closer.
+#[inline]
+pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "Embedding dimension mismatch!");
+
+    -a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| x * y)
+        .sum::<f32>()
 }

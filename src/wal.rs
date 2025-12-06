@@ -5,6 +5,10 @@ use std::fs::{OpenOptions, File};
 use std::io::{Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+/// How much WAL data we buffer in memory before flushing to disk.
+/// 512KB is a good balance for most machines (Windows/Linux/macOS).
+const WAL_BUFFER_BYTES: usize = 512 * 1024;
+
 /// A single WAL record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalEntry {
@@ -15,10 +19,13 @@ pub struct WalEntry {
     pub external_id: String,
 }
 
-/// WAL writer + reader.
+/// WAL writer + reader with buffered writes.
 pub struct Wal {
     path: PathBuf,
     file: File,
+    /// In-memory buffer of encoded records.
+    /// We batch these and write them in big chunks.
+    buf: Vec<u8>,
 }
 
 impl Wal {
@@ -32,37 +39,69 @@ impl Wal {
             .write(true)
             .open(&path_buf)?;
 
-        Ok(Self { path: path_buf, file })
+        Ok(Self {
+            path: path_buf,
+            file,
+            buf: Vec::with_capacity(WAL_BUFFER_BYTES),
+        })
     }
 
-    /// Append a WAL entry and flush it to disk.
+    /// Internal: flush the in-memory buffer to the end of the file.
+    #[inline]
+    fn flush_buf(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+
+        // Seek to end once, append all buffered bytes, flush OS buffers.
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(&self.buf)?;
+        self.file.flush()?; // cross-platform; does *not* fsync, but ensures OS sees it
+
+        self.buf.clear();
+        Ok(())
+    }
+
+    /// Append a WAL entry. We encode it and store it in our in-memory buffer.
+    /// When the buffer gets large enough, we flush it to disk in one go.
     pub fn append(&mut self, entry: &WalEntry) -> Result<()> {
+        // Serialize entry to MessagePack
         let payload = rmp_serde::to_vec(entry)?;
         let len = payload.len();
         if len > u32::MAX as usize {
             bail!("WAL entry too large");
         }
 
+        // Compute CRC over payload
         let mut hasher = Crc32::new();
         hasher.update(&payload);
         let crc = hasher.finalize();
 
-        // Format: [len][payload][crc]
         let len_u32 = (len as u32).to_le_bytes();
         let crc_u32 = crc.to_le_bytes();
 
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&len_u32)?;
-        self.file.write_all(&payload)?;
-        self.file.write_all(&crc_u32)?;
+        // If this record doesn't fit in the remaining buffer, flush first.
+        let needed = 4 + len + 4;
+        if self.buf.len() + needed > WAL_BUFFER_BYTES {
+            self.flush_buf()?;
+        }
 
-        self.file.flush()?; // ensures WAL is durable
+        // Append [len][payload][crc] to the in-memory buffer.
+        self.buf.extend_from_slice(&len_u32);
+        self.buf.extend_from_slice(&payload);
+        self.buf.extend_from_slice(&crc_u32);
 
         Ok(())
     }
 
     /// Iterate through WAL entries (for recovery).
+    ///
+    /// We first flush the in-memory buffer so disk contents are complete,
+    /// then read from the beginning of the file.
     pub fn replay(&mut self) -> Result<Vec<WalEntry>> {
+        // ensure buffered bytes are persisted before reading
+        self.flush_buf()?;
+
         let mut entries = Vec::new();
 
         self.file.seek(SeekFrom::Start(0))?;
@@ -112,9 +151,26 @@ impl Wal {
     }
 
     /// Truncate the WAL (after snapshot).
+    ///
+    /// After a full snapshot, WAL contents are no longer needed:
+    /// the snapshot already reflects all in-memory state.
     pub fn truncate(&mut self) -> Result<()> {
+        // Discard anything pending in RAM
+        self.buf.clear();
+
+        // Clear the file itself
         self.file.set_len(0)?;
-        self.file.flush()?;
+        self.file.flush()?; // OS-level flush, portable
+
         Ok(())
+    }
+}
+
+/// Best-effort flush of the buffer when the WAL is dropped.
+/// This covers normal process shutdown on Windows/Linux/macOS.
+impl Drop for Wal {
+    fn drop(&mut self) {
+        // Ignore errors on drop; nothing we can sensibly do here.
+        let _ = self.flush_buf();
     }
 }
