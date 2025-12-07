@@ -1,130 +1,129 @@
-use criterion::{criterion_group, criterion_main, Criterion, black_box};
-use rand::{rng, Rng};
+use std::hint;
+use criterion::{Criterion, criterion_group, criterion_main};
+use rand::{Rng, rng};
 use serde_json::json;
-use futures::executor::block_on;
+use tokio::runtime::Runtime;
 
 use miurst::embedded_db::EmbeddedDB;
 
 // -------------------------------------------------------------
 // Helpers
 // -------------------------------------------------------------
+
 fn random_vec(dim: usize) -> Vec<f32> {
     let mut rng = rng();
     (0..dim).map(|_| rng.random::<f32>()).collect()
 }
 
-/// Create a fresh EmbeddedDB for benchmarking, using temp paths.
-fn new_temp_db() -> EmbeddedDB {
-    EmbeddedDB::new(
-        16,
-        64,
-        "bench_chunks.db",
-        "bench_meta.db",
-        "bench_wal.log",
+fn fresh_db() -> EmbeddedDB {
+    // Delete files every time
+    let _ = std::fs::remove_file("bench_chunks.db");
+    let _ = std::fs::remove_file("bench_meta.db");
+    let _ = std::fs::remove_file("bench_wal.log");
 
-    ).expect("failed to create EmbeddedDB")
+    EmbeddedDB::new(16, 64, "bench_chunks.db", "bench_meta.db", "bench_wal.log").expect("db")
 }
 
 // -------------------------------------------------------------
-// BENCH: INSERT
+// INSERT (bulk 10k)
 // -------------------------------------------------------------
+
 fn bench_insert(c: &mut Criterion) {
-    let db = new_temp_db();
-    let dim = 128;
+    let rt = Runtime::new().unwrap();
 
-    c.bench_function("insert 10k vectors (128d)", |b| {
+    c.bench_function("insert 10k vectors (128d, WAL)", |b| {
         b.iter(|| {
-            let v = random_vec(dim);
+            let db = fresh_db();
 
-            // insert now expects: embedding, text chunk, metadata
-            let _ = block_on(db.insert(
-                v,
-                "test chunk".to_string(),
-                json!({ "bench": true })
-            ));
+            rt.block_on(async {
+                for _ in 0..10_000 {
+                    let v = random_vec(128);
+                    db.insert(v, "chunk".into(), json!({"b":1})).await.unwrap();
+                }
+            });
+
+            hint::black_box(());
         });
     });
 }
 
 // -------------------------------------------------------------
-// BENCH: SEARCH
+// SEARCH
 // -------------------------------------------------------------
+
 fn bench_search(c: &mut Criterion) {
-    let db = new_temp_db();
+    let rt = Runtime::new().unwrap();
+    let db = fresh_db();
 
-    // Pre-load 50k vectors
-    for _ in 0..50_000 {
-        let _ = block_on(db.insert(
-            random_vec(128),
-            "hello world".to_string(),
-            json!({})
-        ));
-    }
+    // Build a fixed DB once, outside benchmark hot path
+    rt.block_on(async {
+        for _ in 0..50_000 {
+            db.insert(random_vec(128), "hello".into(), json!({}))
+                .await
+                .unwrap();
+        }
+    });
 
+    // Fixed query
     let query = random_vec(128);
 
     c.bench_function("search k=10 ef=32", |b| {
         b.iter(|| {
-            let _ = block_on(
-                db.query(query.clone(), 10, 32)
-            );
+            rt.block_on(async {
+                let _ = db.query(query.clone(), 10, 32).await.unwrap();
+            });
         });
     });
 
     c.bench_function("search k=10 ef=128", |b| {
         b.iter(|| {
-            let _ = block_on(
-                db.query(query.clone(), 10, 128)
-            );
+            rt.block_on(async {
+                let _ = db.query(query.clone(), 10, 128).await.unwrap();
+            });
         });
     });
 
     c.bench_function("search k=10 ef=256", |b| {
         b.iter(|| {
-            let _ = block_on(
-                db.query(query.clone(), 10, 256)
-            );
+            rt.block_on(async {
+                let _ = db.query(query.clone(), 10, 256).await.unwrap();
+            });
         });
     });
 }
 
 // -------------------------------------------------------------
-// BENCH: ACCURACY
+// ACCURACY (no heavy I/O)
 // -------------------------------------------------------------
-fn bench_accuracy(c: &mut Criterion) {
-    let db = new_temp_db();
 
-    // Two 20k clusters
-    for i in 0..20_000 {
-        let _ = block_on(
-            db.insert(vec![i as f32, 0.0], i.to_string(), json!({}))
-        );
-    }
-    for i in 0..20_000 {
-        let _ = block_on(
-            db.insert(vec![10000.0 + i as f32, 0.0], i.to_string(), json!({}))
-        );
-    }
+fn bench_accuracy(c: &mut Criterion) {
+    let rt = Runtime::new().unwrap();
+    let db = fresh_db();
+
+    rt.block_on(async {
+        for i in 0..20_000 {
+            db.insert(vec![i as f32, 0.0], "c".into(), json!({}))
+                .await
+                .unwrap();
+        }
+        for i in 0..20_000 {
+            db.insert(vec![10_000.0 + i as f32, 0.0], "c".into(), json!({}))
+                .await
+                .unwrap();
+        }
+    });
 
     let query = vec![10.0, 0.0];
 
     c.bench_function("accuracy ef sweep", |b| {
         b.iter(|| {
-            for ef in [8, 16, 32, 64, 128, 256] {
-                let r = block_on(
-                    db.query(query.clone(), 1, ef)
-                );
-                black_box(r);
+            for &ef in &[8, 16, 32, 64, 128, 256] {
+                let _ = rt.block_on(async { db.query(query.clone(), 1, ef).await.unwrap() });
             }
         });
     });
 }
 
 // -------------------------------------------------------------
-criterion_group!(
-    benches,
-    bench_insert,
-    bench_search,
-    bench_accuracy
-);
+criterion_group!(benches, bench_insert, bench_search, bench_accuracy);
 criterion_main!(benches);

@@ -7,12 +7,12 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::chunkstore::ChunkStore;
-use crate::hnsw::{l2, Graph, SearchScratch};
+use crate::hnsw::{l2, Graph, Inserter, SearchScratch};
 use crate::idmap::{IdMap, MappingEntry};
 use crate::index_builder::save_graph_paged;
 use crate::index_loader::load_graph_paged;
 use crate::metastore::{MetaRecord, MetaStore};
-use crate::wal::{Wal, WalEntry};
+use crate::wal::{FsyncPolicy, Wal, WalEntry};
 
 /// One query result row.
 #[derive(Debug, Clone)]
@@ -26,6 +26,7 @@ pub struct QueryHit {
 /// High-level embedded DB: HNSW + chunk store + metadata + id mapping + WAL.
 pub struct EmbeddedDB {
     pub index: Arc<RwLock<Graph>>,
+    pub inserter: tokio::sync::Mutex<Inserter>,
 
     pub chunks: Arc<RwLock<ChunkStore>>,
     pub meta: Arc<RwLock<MetaStore>>,
@@ -56,12 +57,49 @@ impl EmbeddedDB {
         meta_path: &str,
         wal_path: &str,
     ) -> Result<Self> {
+        // Default: no fsync (good for benchmarks)
+        Self::new_with_fsync_policy(
+            m,
+            ef,
+            chunk_path,
+            meta_path,
+            wal_path,
+            FsyncPolicy::Never,
+        )
+    }
+
+    pub fn new_balanced(
+        m: usize,
+        ef: usize,
+        chunk_path: &str,
+        meta_path: &str,
+        wal_path: &str,
+    ) -> Result<Self> {
+        Self::new_with_fsync_policy(
+            m,
+            ef,
+            chunk_path,
+            meta_path,
+            wal_path,
+            FsyncPolicy::Interval(std::time::Duration::from_millis(50)),
+        )
+    }
+
+    pub fn new_with_fsync_policy(
+        m: usize,
+        ef: usize,
+        chunk_path: &str,
+        meta_path: &str,
+        wal_path: &str,
+        fsync_policy: FsyncPolicy,
+    ) -> Result<Self> {
         Ok(Self {
             index: Arc::new(RwLock::new(Graph::new(m, ef, l2))),
+            inserter: tokio::sync::Mutex::new(Inserter::new(1024)),
             chunks: Arc::new(RwLock::new(ChunkStore::open(chunk_path)?)),
             meta: Arc::new(RwLock::new(MetaStore::open(meta_path)?)),
             idmap: Arc::new(RwLock::new(IdMap::new())),
-            wal: Arc::new(RwLock::new(Wal::open(wal_path)?)),
+            wal: Arc::new(RwLock::new(Wal::open_with_policy(wal_path, fsync_policy)?)),
         })
     }
 
@@ -105,7 +143,8 @@ impl EmbeddedDB {
         // 4) Apply to in-memory HNSW (normalized embedding)
         let internal_id = {
             let mut idx = self.index.write().await;
-            idx.insert(embedding)
+            let mut ins = self.inserter.lock().await;
+            ins.insert(&mut idx, embedding)
         };
 
         // 5) Update IdMap
@@ -233,15 +272,12 @@ impl EmbeddedDB {
         let has_index = Path::new(&index_path).exists();
         let has_idmap = Path::new(&idmap_path).exists();
 
-        // Only attempt snapshot load if both pieces exist
+        // Load snapshot if complete
         if has_index && has_idmap {
-            // Load paged index
             {
                 let mut idx = self.index.write().await;
                 *idx = load_graph_paged(&index_path)?;
             }
-
-            // Load idmap
             {
                 let mut map = self.idmap.write().await;
                 *map = IdMap::load(&idmap_path)?;
@@ -258,15 +294,21 @@ impl EmbeddedDB {
             return Ok(());
         }
 
+        // Apply each WAL entry
         for e in wal_entries {
             let internal_id = {
+                // Lock both the HNSW and the inserter
                 let mut idx = self.index.write().await;
-                // Normalize on recovery as well (idempotent if already normalized).
+                let mut ins = self.inserter.lock().await;
+
+                // Normalize (idempotent)
                 let mut emb = e.embedding.clone();
                 normalize_in_place(&mut emb);
-                idx.insert(emb)
+
+                ins.insert(&mut idx, emb)
             };
 
+            // Update idmap after insertion
             let mut idmap = self.idmap.write().await;
             idmap.set(internal_id, e.chunk_id, e.meta_id);
         }

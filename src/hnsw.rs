@@ -35,7 +35,7 @@ impl Graph {
         Self {
             max_level: -1,
             enter_point: None,
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(1024), // small pre-reserve to avoid tiny reallocs
             m,
             ef_construction,
             distance,
@@ -102,11 +102,91 @@ impl SearchScratch {
         if self.visited.len() < num_nodes {
             self.visited.resize(num_nodes, 0);
         } else {
-            // reuse buffer
             self.visited.fill(0);
         }
         self.candidates.clear();
         self.results.clear();
+    }
+}
+
+//
+// ──────────────────────────────────────────────────────────
+//   Inserter: owns scratch and does HNSW insertions
+// ──────────────────────────────────────────────────────────
+//
+
+pub struct Inserter {
+    scratch: SearchScratch,
+}
+
+impl Inserter {
+    /// Create an inserter with an initial capacity hint (number of nodes).
+    pub fn new(capacity_hint: usize) -> Self {
+        Self {
+            scratch: SearchScratch::new(capacity_hint),
+        }
+    }
+
+    /// Insert a new embedding into the given graph.
+    /// This is basically your old Graph::insert, but using `self.scratch`.
+    pub fn insert(&mut self, g: &mut Graph, embedding: Vec<f32>) -> usize {
+        let new_level = g.sample_level();
+        let new_id = g.nodes.len();
+
+        g.nodes.push(Node {
+            embedding,
+            adj_list: (0..=new_level).map(|_| Vec::with_capacity(g.m)).collect(),
+        });
+
+        // First node
+        if g.enter_point.is_none() {
+            g.enter_point = Some(new_id);
+            g.max_level = new_level as i32;
+            return new_id;
+        }
+
+        let mut curr = g.enter_point.unwrap();
+
+        // descend from top to new_level+1 using greedy search
+        for layer in ((new_level + 1)..=g.max_level as usize).rev() {
+            curr = g.multi_start_greedy(&g.nodes[new_id].embedding, curr, layer, 4);
+        }
+
+        // Reuse scratch across inserts
+        self.scratch.reset(g.nodes.len());
+
+        // connect on levels [0..=new_level]
+        for layer in (0..=new_level).rev() {
+            let neighbors = g.ef_search_with_scratch(
+                &g.nodes[new_id].embedding,
+                curr,
+                g.ef_construction,
+                layer,
+                &mut self.scratch,
+            );
+
+            if neighbors.is_empty() {
+                continue;
+            }
+
+            let selected = g.select_neighbors(&g.nodes[new_id].embedding, &neighbors);
+            if selected.is_empty() {
+                continue;
+            }
+
+            for &nbr in &selected {
+                g.connect(new_id, nbr as usize, layer);
+            }
+
+            curr = selected[0] as usize;
+        }
+
+        if new_level as i32 > g.max_level {
+            g.max_level = new_level as i32;
+            g.enter_point = Some(new_id);
+        }
+
+        new_id
     }
 }
 
@@ -155,7 +235,6 @@ impl Graph {
                 break;
             }
 
-            // distance to current only once per iteration
             let mut best = current;
             let mut best_dist = (self.distance)(query, &self.nodes[current].embedding);
             let mut changed = false;
@@ -183,6 +262,28 @@ impl Graph {
 
         current
     }
+
+    //swap this with standalone greedy if performance degrades later
+    fn multi_start_greedy(&self, query: &[f32], start: usize, level: usize, attempts: usize) -> usize {
+        let mut best = self.greedy_search(query, start, level);
+        let mut best_dist = (self.distance)(query, &self.nodes[best].embedding);
+
+        for _ in 0..attempts {
+            let mut rng = rand::rng();
+            let r = rng.random_range(0..self.nodes.len());
+
+            let candidate = self.greedy_search(query, r, level);
+            let d = (self.distance)(query, &self.nodes[candidate].embedding);
+
+            if d < best_dist {
+                best = candidate;
+                best_dist = d;
+            }
+        }
+
+        best
+    }
+
 }
 
 //
@@ -192,7 +293,7 @@ impl Graph {
 //
 
 impl Graph {
-    /// Original version (kept for completeness, no longer used by `search`).
+    /// Original version (kept for completeness, not used directly now).
     fn ef_search(&self, query: &[f32], start: usize, ef: usize, level: usize) -> Vec<u32> {
         if ef == 0 {
             return Vec::new();
@@ -203,11 +304,10 @@ impl Graph {
             return Vec::new();
         }
 
-        // Much faster than HashSet<u32> for dense IDs [0..n)
         let mut visited = vec![false; n];
 
-        let mut candidates: BinaryHeap<Candidate> = BinaryHeap::new(); // min-heap
-        let mut results: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new(); // max-heap
+        let mut candidates: BinaryHeap<Candidate> = BinaryHeap::new();
+        let mut results: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
 
         let d0 = (self.distance)(query, &self.nodes[start].embedding);
         let entry = Candidate {
@@ -222,8 +322,6 @@ impl Graph {
         while let Some(current) = candidates.pop() {
             let worst = results.peek().unwrap().0.dist;
 
-            // If the best candidate is worse than the worst result
-            // AND we already have ef results, we can stop.
             if current.dist > worst && results.len() >= ef {
                 break;
             }
@@ -251,7 +349,6 @@ impl Graph {
                     results.push(Reverse(cand));
                     candidates.push(cand);
                 } else if d < results.peek().unwrap().0.dist {
-                    // better than current worst; replace worst
                     results.pop();
                     results.push(Reverse(cand));
                     candidates.push(cand);
@@ -259,7 +356,6 @@ impl Graph {
             }
         }
 
-        // Extract candidates sorted by distance ascending
         results
             .into_sorted_vec()
             .into_iter()
@@ -338,9 +434,12 @@ impl Graph {
             }
         }
 
-        // Return sorted by distance ascending (like original ef_search).
-        let mut v: Vec<Candidate> = results.iter().map(|Reverse(c)| *c).collect();
-        v.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(Ordering::Equal));
+        // Drain heap into a vec and sort ascending by distance.
+        let mut v: Vec<Candidate> = Vec::with_capacity(results.len());
+        while let Some(Reverse(c)) = results.pop() {
+            v.push(c);
+        }
+        v.sort_unstable_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(Ordering::Equal));
         v.into_iter().map(|c| c.id).collect()
     }
 }
@@ -353,7 +452,6 @@ impl Graph {
 
 impl Graph {
     fn select_neighbors(&self, query: &[f32], candidates: &[u32]) -> Vec<u32> {
-        // (id, dist(query, id)) sorted by dist
         let mut sorted: Vec<(u32, f32)> = Vec::with_capacity(candidates.len());
         for &id in candidates {
             let dist = (self.distance)(query, &self.nodes[id as usize].embedding);
@@ -402,12 +500,10 @@ impl Graph {
             return;
         }
 
-        // dedupe a → b
         if !self.nodes[a].adj_list[level].contains(&(b as u32)) {
             self.nodes[a].adj_list[level].push(b as u32);
         }
 
-        // dedupe b → a
         if !self.nodes[b].adj_list[level].contains(&(a as u32)) {
             self.nodes[b].adj_list[level].push(a as u32);
         }
@@ -422,74 +518,6 @@ impl Graph {
             let pruned = self.select_neighbors(&self.nodes[node].embedding, &neigh);
             self.nodes[node].adj_list[level] = pruned;
         }
-    }
-}
-
-//
-// ──────────────────────────────────────────────────────────
-//   INSERT (now uses scratch-based EF search)
-// ──────────────────────────────────────────────────────────
-//
-
-impl Graph {
-    pub fn insert(&mut self, embedding: Vec<f32>) -> usize {
-        let new_level = self.sample_level();
-        let new_id = self.nodes.len();
-
-        self.nodes.push(Node {
-            embedding,
-            adj_list: (0..=new_level).map(|_| Vec::with_capacity(self.m)).collect(),
-        });
-
-        // First node
-        if self.enter_point.is_none() {
-            self.enter_point = Some(new_id);
-            self.max_level = new_level as i32;
-            return new_id;
-        }
-
-        let mut curr = self.enter_point.unwrap();
-
-        // descend from top to new_level+1 using greedy search
-        for layer in ((new_level + 1)..=self.max_level as usize).rev() {
-            curr = self.greedy_search(&self.nodes[new_id].embedding, curr, layer);
-        }
-
-        // Reusable scratch for this insertion (avoids reallocating per layer)
-        let mut scratch = SearchScratch::new(self.nodes.len());
-
-        // connect on levels [0..=new_level]
-        for layer in (0..=new_level).rev() {
-            let neighbors = self.ef_search_with_scratch(
-                &self.nodes[new_id].embedding,
-                curr,
-                self.ef_construction,
-                layer,
-                &mut scratch,
-            );
-
-            if neighbors.is_empty() {
-                continue;
-            }
-
-            let selected = self.select_neighbors(&self.nodes[new_id].embedding, &neighbors);
-            if selected.is_empty() {
-                continue;
-            }
-
-            for &nbr in &selected {
-                self.connect(new_id, nbr as usize, layer);
-            }
-
-            curr = selected[0] as usize;
-        }
-
-        if new_level as i32 > self.max_level {
-            self.max_level = new_level as i32;
-            self.enter_point = Some(new_id);
-        }
-
-        new_id
     }
 }
 
@@ -520,7 +548,7 @@ impl Graph {
         let mut curr = enter;
 
         for layer in (1..=self.max_level).rev() {
-            curr = self.greedy_search(query, curr, layer as usize);
+            curr = self.multi_start_greedy(query, curr, layer as usize, 4);
         }
 
         let ef_final = ef.max(k);
@@ -529,9 +557,7 @@ impl Graph {
         res.into_iter().take(k).collect()
     }
 
-    /// Backwards-compatible search API.
-    /// This still allocates a fresh scratch per call,
-    /// but you can get zero-alloc behavior by using `search_with_scratch`.
+    /// Backwards-compatible search API (allocates scratch).
     pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<u32> {
         let mut scratch = SearchScratch::new(self.nodes.len());
         self.search_with_scratch(query, k, ef, &mut scratch)
@@ -642,13 +668,9 @@ use std::arch::x86_64::{
     _mm_setzero_ps, _mm_storeu_ps, _mm_sub_ps,
 };
 
-// One-time init for SIMD dispatch.
 static INIT_L2: Once = Once::new();
-
-// Function pointer to the final selected implementation.
 static mut L2_IMPL: fn(&[f32], &[f32]) -> f32 = l2_scalar;
 
-/// Initialize L2 implementation once.
 fn init_l2_impl() {
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -669,14 +691,12 @@ fn init_l2_impl() {
     }
 }
 
-/// Public L2 - this is what Graph can use.
 #[inline]
 pub fn l2(a: &[f32], b: &[f32]) -> f32 {
     INIT_L2.call_once(init_l2_impl);
     unsafe { (L2_IMPL)(a, b) }
 }
 
-/// Pure portable scalar L2.
 #[inline]
 fn l2_scalar(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "Embedding dimension mismatch!");
@@ -689,12 +709,6 @@ fn l2_scalar(a: &[f32], b: &[f32]) -> f32 {
         })
         .sum()
 }
-
-//
-// ──────────────────────────────────────────────────────────
-//   AVX2 version (8 floats at once)
-// ──────────────────────────────────────────────────────────
-//
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -718,7 +732,6 @@ unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
         i += 8;
     }
 
-    // horizontal sum of 8 lanes
     let x = _mm256_hadd_ps(sum_vec, sum_vec);
     let x = _mm256_hadd_ps(x, x);
 
@@ -731,7 +744,6 @@ unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
 
     let mut sum = tmp[0];
 
-    // tail
     while i < len {
         let d = a[i] - b[i];
         sum += d * d;
@@ -740,12 +752,6 @@ unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
 
     sum
 }
-
-//
-// ──────────────────────────────────────────────────────────
-//   SSE2 version (4 floats at once)
-// ──────────────────────────────────────────────────────────
-//
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
@@ -769,7 +775,6 @@ unsafe fn l2_sse2(a: &[f32], b: &[f32]) -> f32 {
         i += 4;
     }
 
-    // horizontal sum of 4 lanes
     let x = _mm_hadd_ps(sum_vec, sum_vec);
     let x = _mm_hadd_ps(x, x);
 
@@ -778,7 +783,6 @@ unsafe fn l2_sse2(a: &[f32], b: &[f32]) -> f32 {
 
     let mut sum = tmp[0];
 
-    // tail
     while i < len {
         let d = a[i] - b[i];
         sum += d * d;
@@ -788,7 +792,6 @@ unsafe fn l2_sse2(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// Cosine distance on normalized embeddings: lower = closer.
 #[inline]
 pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "Embedding dimension mismatch!");
