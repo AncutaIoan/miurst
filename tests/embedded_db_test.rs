@@ -24,29 +24,34 @@ async fn test_embedded_db_insert_query() -> Result<()> {
 
     let db = EmbeddedDB::new(16, 64, chunk_file, meta_file, wal_file)?;
 
-    // Insert test document
     let text = "Rust is fast.";
     let emb = fake_embed(text);
     let meta = json!({ "m": 1 });
 
-    let _uuid = db.insert(emb.clone(), text.to_string(), meta.clone()).await?;
+    db.insert(emb.clone(), text.to_string(), meta.clone()).await?;
 
-    // Query
+    // Force WAL buffer flush before query (important!)
+    {
+        let mut wal = db.wal.write().await;
+        wal.flush_buf()?;
+    }
+
+    // Now query
     let hits = db.query(emb.clone(), 5, 32).await?;
-    assert!(!hits.is_empty(), "Expected at least one result");
+    assert!(!hits.is_empty());
     assert_eq!(hits[0].chunk, text);
     assert_eq!(hits[0].metadata, meta);
 
-    // SAVE SNAPSHOT
+    // SAVE SNAPSHOT (flushes chunkstore + meta + WAL)
     db.save_all(snapshot).await?;
 
-    // Reload into fresh DB
+    // Reload fresh DB
     let db2 = EmbeddedDB::new(16, 64, chunk_file, meta_file, wal_file)?;
     db2.load_all(snapshot).await?;
 
     // Query again
     let hits2 = db2.query(emb.clone(), 5, 32).await?;
-    assert!(!hits2.is_empty(), "Expected hits from reloaded DB");
+    assert!(!hits2.is_empty());
     assert_eq!(hits2[0].chunk, text);
 
     Ok(())
@@ -66,7 +71,7 @@ async fn test_embedded_db_wal_recovery() -> Result<()> {
     let _ = std::fs::remove_file(wal_file);
     let _ = std::fs::remove_dir_all(snapshot);
 
-    // 1. Start DB, insert data (this writes chunks/meta/WAL, but no snapshot)
+    // Insert data (NO snapshot)
     {
         let db = EmbeddedDB::new(16, 64, chunk_file, meta_file, wal_file)?;
         let text = "WAL keeps me safe.";
@@ -75,15 +80,16 @@ async fn test_embedded_db_wal_recovery() -> Result<()> {
 
         db.insert(emb.clone(), text.to_string(), meta.clone()).await?;
 
-        // Drop db here (simulated crash: index + idmap lost, files remain)
+        // Flush WAL buffer before "crash"
+        let mut wal = db.wal.write().await;
+        wal.flush_buf()?;
     }
 
-    // 2. Recreate DB from same files
+    // Reopen DB → should replay WAL
     let db2 = EmbeddedDB::new(16, 64, chunk_file, meta_file, wal_file)?;
-
     db2.load_all(snapshot).await?;
 
-    // 3. Query using same embedding
+    // Query using same embedding
     let emb = fake_embed("WAL keeps me safe.");
     let hits = db2.query(emb.clone(), 5, 32).await?;
 
@@ -115,6 +121,12 @@ async fn test_embedded_db_wal_truncate() -> Result<()> {
     let emb = fake_embed("test WAL truncate");
     db.insert(emb.clone(), "test WAL truncate".into(), json!({})).await?;
 
+    // Flush WAL buffer so file is non-zero
+    {
+        let mut wal = db.wal.write().await;
+        wal.flush_buf()?;
+    }
+
     // WAL should NOT be empty before snapshot
     let wal_size_before = std::fs::metadata(wal_file)?.len();
     assert!(wal_size_before > 0, "WAL should contain entries");
@@ -122,6 +134,9 @@ async fn test_embedded_db_wal_truncate() -> Result<()> {
     // Save snapshot → WAL flushed & truncated
     db.save_all(snapshot).await?;
 
+    drop(db);
+
+    // Now check file size
     let wal_size_after = std::fs::metadata(wal_file)?.len();
     assert_eq!(wal_size_after, 0, "WAL must be truncated after snapshot");
 

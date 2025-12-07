@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
-use std::fs::{OpenOptions, File};
-use std::io::{Read, Write, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub type ChunkId = u64;
@@ -19,19 +19,26 @@ impl ChunkStore {
         let path_buf = path.as_ref().to_path_buf();
         let file_exists = path_buf.exists();
 
+        // IMPORTANT: use append(true) for fast writes.
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
+            .append(true)
             .create(true)
             .open(&path_buf)?;
 
+        // Build offsets index if file existed.
         let offsets = if file_exists {
             Self::rebuild_index(&mut file)?
         } else {
             Vec::new()
         };
 
-        Ok(Self { path: path_buf, file, offsets })
+        Ok(Self {
+            path: path_buf,
+            file,
+            offsets,
+        })
     }
 
     /// Total number of chunks.
@@ -44,25 +51,26 @@ impl ChunkStore {
     }
 
     /// Append a new text chunk. Returns its ChunkId.
+    /// This no longer flushes per-insert (WAL handles durability).
     pub fn insert(&mut self, text: &str) -> Result<ChunkId> {
         let bytes = text.as_bytes();
         let len = bytes.len();
         if len > u32::MAX as usize {
             bail!("chunk too large (> u32::MAX)");
         }
-        let len_u32 = len as u32;
 
-        // Seek to end
-        let end = self.file.seek(SeekFrom::End(0))?;
         let id = self.offsets.len() as ChunkId;
 
-        // Write length prefix
-        let len_bytes = len_u32.to_le_bytes();
-        self.file.write_all(&len_bytes)?;
-        self.file.write_all(bytes)?;
-        self.file.flush()?;
-
+        // Current EOF offset.
+        let end = self.file.metadata()?.len();
         self.offsets.push(end);
+
+        // Append [len][bytes]
+        self.file.write_all(&(len as u32).to_le_bytes())?;
+        self.file.write_all(bytes)?;
+
+        // NO flush here — WAL ensures operation ordering and snapshot will flush.
+
         Ok(id)
     }
 
@@ -74,6 +82,8 @@ impl ChunkStore {
         }
 
         let offset = self.offsets[idx];
+
+        // Must seek before reading.
         self.file.seek(SeekFrom::Start(offset))?;
 
         let mut len_bytes = [0u8; 4];
@@ -83,10 +93,20 @@ impl ChunkStore {
         let mut buf = vec![0u8; len];
         self.file.read_exact(&mut buf)?;
 
-        let s = String::from_utf8(buf)
-            .map_err(|e| anyhow::anyhow!("invalid UTF-8 chunk: {}", e))?;
+        let s =
+            String::from_utf8(buf)
+                .map_err(|e| anyhow::anyhow!("invalid UTF-8 chunk: {}", e))?;
         Ok(s)
     }
+
+    /// Flush pending chunk writes (used during snapshot).
+    /// Unlike WAL, this always performs a durable fsync.
+    pub fn flush(&mut self) -> Result<()> {
+        self.file.flush()?;      // push to OS page cache
+        self.file.sync_data()?;  // durable flush
+        Ok(())
+    }
+
 
     /// Rebuild offsets index by scanning the file once.
     fn rebuild_index(file: &mut File) -> Result<Vec<u64>> {
@@ -101,12 +121,12 @@ impl ChunkStore {
                 Ok(()) => {
                     let len = u32::from_le_bytes(len_bytes) as u64;
                     offsets.push(pos);
-                    // Skip over chunk body
+
+                    // Skip body
                     file.seek(SeekFrom::Current(len as i64))?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    // Reached clean end
-                    break;
+                    break; // clean end
                 }
                 Err(e) => return Err(e.into()),
             }
