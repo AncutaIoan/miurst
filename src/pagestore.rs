@@ -7,9 +7,8 @@ use anyhow::{Result, bail};
 use crc32fast::Hasher as Crc32;
 use memmap2::{MmapMut, Mmap, MmapOptions};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
-use std::{mem, ptr};
+use std::ptr;
 
 /// Read/write page store (mutable).
 pub struct PageStore {
@@ -231,7 +230,7 @@ impl PageStore {
         let sb_bytes = unsafe {
             std::slice::from_raw_parts(
                 sb as *const Superblock as *const u8,
-                mem::size_of::<Superblock>(),
+                size_of::<Superblock>(),
             )
         };
 

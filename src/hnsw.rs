@@ -50,7 +50,7 @@ impl Graph {
 //
 
 #[derive(Copy, Clone)]
-struct Candidate {
+pub struct Candidate {
     id: u32,
     dist: f32,
 }
@@ -293,76 +293,6 @@ impl Graph {
 //
 
 impl Graph {
-    /// Original version (kept for completeness, not used directly now).
-    fn ef_search(&self, query: &[f32], start: usize, ef: usize, level: usize) -> Vec<u32> {
-        if ef == 0 {
-            return Vec::new();
-        }
-
-        let n = self.nodes.len();
-        if n == 0 {
-            return Vec::new();
-        }
-
-        let mut visited = vec![false; n];
-
-        let mut candidates: BinaryHeap<Candidate> = BinaryHeap::new();
-        let mut results: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
-
-        let d0 = (self.distance)(query, &self.nodes[start].embedding);
-        let entry = Candidate {
-            id: start as u32,
-            dist: d0,
-        };
-
-        candidates.push(entry);
-        results.push(Reverse(entry));
-        visited[start] = true;
-
-        while let Some(current) = candidates.pop() {
-            let worst = results.peek().unwrap().0.dist;
-
-            if current.dist > worst && results.len() >= ef {
-                break;
-            }
-
-            let cid = current.id as usize;
-
-            if level >= self.nodes[cid].adj_list.len() {
-                continue;
-            }
-
-            for &nbr in &self.nodes[cid].adj_list[level] {
-                let nidx = nbr as usize;
-                if nidx >= n {
-                    continue;
-                }
-                if visited[nidx] {
-                    continue;
-                }
-                visited[nidx] = true;
-
-                let d = (self.distance)(query, &self.nodes[nidx].embedding);
-                let cand = Candidate { id: nbr, dist: d };
-
-                if results.len() < ef {
-                    results.push(Reverse(cand));
-                    candidates.push(cand);
-                } else if d < results.peek().unwrap().0.dist {
-                    results.pop();
-                    results.push(Reverse(cand));
-                    candidates.push(cand);
-                }
-            }
-        }
-
-        results
-            .into_sorted_vec()
-            .into_iter()
-            .map(|Reverse(c)| c.id)
-            .collect()
-    }
-
     /// Optimized EF-search using a reusable SearchScratch.
     fn ef_search_with_scratch(
         &self,
@@ -500,18 +430,20 @@ impl Graph {
             return;
         }
 
-        if !self.nodes[a].adj_list[level].contains(&(b as u32)) {
-            self.nodes[a].adj_list[level].push(b as u32);
-        }
-
-        if !self.nodes[b].adj_list[level].contains(&(a as u32)) {
-            self.nodes[b].adj_list[level].push(a as u32);
-        }
+        self.add_bidirectional_edge(a, b, level);
 
         self.prune(a, level);
         self.prune(b, level);
     }
-
+    fn add_bidirectional_edge(&mut self, a: usize, b: usize, level: usize) {
+        self.add_edge_if_missing(a, b, level);
+        self.add_edge_if_missing(b, a, level);
+    }
+    fn add_edge_if_missing(&mut self, from: usize, to: usize, level: usize) {
+        if !self.nodes[from].adj_list[level].contains(&(to as u32)) {
+            self.nodes[from].adj_list[level].push(to as u32);
+        }
+    }
     fn prune(&mut self, node: usize, level: usize) {
         let neigh = self.nodes[node].adj_list[level].clone();
         if neigh.len() > self.m {
@@ -694,7 +626,7 @@ fn init_l2_impl() {
 #[inline]
 pub fn l2(a: &[f32], b: &[f32]) -> f32 {
     INIT_L2.call_once(init_l2_impl);
-    unsafe { (L2_IMPL)(a, b) }
+    unsafe { L2_IMPL(a, b) }
 }
 
 #[inline]

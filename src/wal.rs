@@ -138,7 +138,7 @@ impl Wal {
     fn decode_entry_payload(mut payload: &[u8]) -> Result<WalEntry> {
         use std::mem::size_of;
 
-        let mut take_u64 = |buf: &mut &[u8]| -> Result<u64> {
+        let take_u64 = |buf: &mut &[u8]| -> Result<u64> {
             if buf.len() < size_of::<u64>() {
                 bail!("WAL payload truncated (u64)");
             }
@@ -147,7 +147,7 @@ impl Wal {
             Ok(u64::from_le_bytes(head.try_into().unwrap()))
         };
 
-        let mut take_u32 = |buf: &mut &[u8]| -> Result<u32> {
+        let take_u32 = |buf: &mut &[u8]| -> Result<u32> {
             if buf.len() < size_of::<u32>() {
                 bail!("WAL payload truncated (u32)");
             }
@@ -181,7 +181,7 @@ impl Wal {
         let mut embedding = Vec::with_capacity(emb_len);
 
         for chunk in emb_bytes.chunks_exact(size_of::<f32>()) {
-            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            let v = f32::from_le_bytes(chunk.try_into()?);
             embedding.push(v);
         }
 
@@ -242,36 +242,20 @@ impl Wal {
 
         loop {
             let mut len_bytes = [0u8; 4];
-            match self.file.read_exact(&mut len_bytes) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    // Clean EOF: we're done.
-                    break;
-                }
-                Err(e) => return Err(e.into()),
+            if !self.read_exact_or_eof(&mut len_bytes)? {
+                break; // clean EOF
             }
-
             let len = u32::from_le_bytes(len_bytes) as usize;
 
             let mut crc_bytes = [0u8; 4];
-            if let Err(e) = self.file.read_exact(&mut crc_bytes) {
-                // Truncated header at tail → stop replay.
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    break;
-                } else {
-                    return Err(e.into());
-                }
+            if !self.read_exact_or_eof(&mut crc_bytes)? {
+                break; // truncated header → stop replay
             }
             let stored_crc = u32::from_le_bytes(crc_bytes);
 
             let mut payload = vec![0u8; len];
-            if let Err(e) = self.file.read_exact(&mut payload) {
-                // Truncated payload at tail → stop replay.
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    break;
-                } else {
-                    return Err(e.into());
-                }
+            if !self.read_exact_or_eof(&mut payload)? {
+                break; // truncated payload → stop replay
             }
 
             // Compute CRC
@@ -289,6 +273,14 @@ impl Wal {
         }
 
         Ok(entries)
+    }
+
+    fn read_exact_or_eof(&mut self, buf: &mut [u8]) -> Result<bool> {
+        match self.file.read_exact(buf) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Truncate the WAL (after snapshot).

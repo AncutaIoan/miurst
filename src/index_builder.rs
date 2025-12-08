@@ -41,7 +41,7 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
 
     // Vector slab: one dense block: node_count * dims * 4 bytes
     let vec_bytes_total =
-        node_count as u64 * dims as u64 * std::mem::size_of::<f32>() as u64;
+        node_count as u64 * dims as u64 * size_of::<f32>() as u64;
 
     // Body per page = PAGE_SIZE - header
     let body_size = (PAGE_SIZE - PAGE_HEADER_SIZE) as u64;
@@ -60,7 +60,7 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
         total_adj_entries += entries;
     }
     let adj_bytes_total =
-        total_adj_entries * std::mem::size_of::<u32>() as u64;
+        total_adj_entries * size_of::<u32>() as u64;
     let adj_slab_pages =
         ((adj_bytes_total + body_size - 1) / body_size) as u32;
 
@@ -107,7 +107,7 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
     // then write them page by page.
     //
 
-    let node_rec_size = std::mem::size_of::<NodeRecord>();
+    let node_rec_size = size_of::<NodeRecord>();
     let per_page = node_records_per_page();
 
     let mut node_records: Vec<NodeRecord> = Vec::with_capacity(node_count);
@@ -123,14 +123,14 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
     let mut next_adj_offset: u64 = 0;
 
     // Fill vector + adjacency slabs and node records
-    for (node_id, node) in graph.nodes.iter().enumerate() {
+    for (_, node) in graph.nodes.iter().enumerate() {
         // ---- Vectors ----
         let vec_offset = next_vec_offset;
         let floats = &node.embedding;
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 floats.as_ptr() as *const u8,
-                floats.len() * std::mem::size_of::<f32>(),
+                floats.len() * size_of::<f32>(),
             )
         };
         let start = next_vec_offset as usize;
@@ -153,7 +153,7 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 adj_entries_u32.as_ptr() as *const u8,
-                adj_entries_u32.len() * std::mem::size_of::<u32>(),
+                adj_entries_u32.len() * size_of::<u32>(),
             )
         };
         let start = next_adj_offset as usize;
@@ -199,6 +199,16 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
     //
     // Write vector slab pages
     //
+    write_slab_pages(vec_slab_pages, vec_slab_start, &mut store, &mut vec_slab)?;
+    write_slab_pages(adj_slab_pages, adj_slab_start, &mut store, &mut adj_slab)?;
+
+    store.flush()?;
+    std::fs::rename(tmp_path, path)?;
+
+    Ok(())
+}
+
+fn write_slab_pages(vec_slab_pages: u32, vec_slab_start: u32, store: &mut PageStore, vec_slab: &mut Vec<u8>) -> Result<()> {
     let mut remaining = &vec_slab[..];
     for page_i in 0..vec_slab_pages {
         let pid = vec_slab_start + page_i;
@@ -207,22 +217,6 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
         store.write_page_body(pid, chunk)?;
         remaining = &remaining[chunk_len..];
     }
-
-    //
-    // Write adjacency slab pages
-    //
-    let mut remaining = &adj_slab[..];
-    for page_i in 0..adj_slab_pages {
-        let pid = adj_slab_start + page_i;
-        let chunk_len = (PAGE_SIZE - PAGE_HEADER_SIZE).min(remaining.len());
-        let chunk = &remaining[..chunk_len];
-        store.write_page_body(pid, chunk)?;
-        remaining = &remaining[chunk_len..];
-    }
-
-    store.flush()?;
-    std::fs::rename(tmp_path, path)?;
-
     Ok(())
 }
 
@@ -232,7 +226,7 @@ fn superblock_to_body(sb: &Superblock) -> Vec<u8> {
     let sb_bytes = unsafe {
         std::slice::from_raw_parts(
             sb as *const Superblock as *const u8,
-            std::mem::size_of::<Superblock>(),
+            size_of::<Superblock>(),
         )
     };
     body[..sb_bytes.len()].copy_from_slice(sb_bytes);

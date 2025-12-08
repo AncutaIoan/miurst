@@ -1,5 +1,3 @@
-use std::mem;
-
 /// Size of a physical page in bytes (must match OS page size for mmap efficiency).
 pub const PAGE_SIZE: usize = 4096;
 
@@ -10,7 +8,7 @@ pub const MAGIC_INDEX: &[u8; 8] = b"MIURSTDB";
 pub const INDEX_VERSION: u32 = 1;
 
 /// Size in bytes of the per-page header (checksum + page_id).
-pub const PAGE_HEADER_SIZE: usize = mem::size_of::<PageHeader>();
+pub const PAGE_HEADER_SIZE: usize = size_of::<PageHeader>();
 
 /// Header stored at the beginning of *every* page.
 #[repr(C)]
@@ -100,7 +98,7 @@ impl Superblock {
 /// How many NodeRecords fit in one page body.
 pub fn node_records_per_page() -> usize {
     let body = PAGE_SIZE - PAGE_HEADER_SIZE;
-    body / mem::size_of::<NodeRecord>()
+    body / size_of::<NodeRecord>()
 }
 
 /// Total pages needed for given node count.
