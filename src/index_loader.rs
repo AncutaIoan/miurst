@@ -4,7 +4,6 @@ use crate::format::{
     Superblock,
     NodeRecord,
     PAGE_SIZE,
-    PAGE_HEADER_SIZE,
     node_records_per_page,
 };
 use crate::pagestore::PageStoreRO;
@@ -35,7 +34,7 @@ pub fn load_graph_paged(path: &str) -> Result<Graph> {
 
     let dims = sb.dims as usize;
     let per_page = node_records_per_page();
-    let node_rec_size = std::mem::size_of::<NodeRecord>();
+    let node_rec_size = size_of::<NodeRecord>();
 
     // Read node records
     let mut node_records: Vec<NodeRecord> = Vec::with_capacity(node_count);
@@ -67,8 +66,7 @@ pub fn load_graph_paged(path: &str) -> Result<Graph> {
     //
 
     // Vector slab
-    let vec_body_size = PAGE_SIZE - PAGE_HEADER_SIZE;
-    let vec_total_bytes = (node_count * dims * std::mem::size_of::<f32>()) as usize;
+    let vec_total_bytes = node_count * dims * size_of::<f32>();
     let mut vec_slab = vec![0u8; vec_total_bytes];
     let mut written = 0usize;
     for page_i in 0..sb.vec_slab_pages {
@@ -83,13 +81,12 @@ pub fn load_graph_paged(path: &str) -> Result<Graph> {
     }
 
     // Adjacency slab
-    let adj_body_size = PAGE_SIZE - PAGE_HEADER_SIZE;
     let mut adj_slab: Vec<u8> = Vec::new();
 
     // total adj bytes = max(adj_offset + adj_len*4)
     let mut max_adj_end: u64 = 0;
     for rec in &node_records {
-        let end = rec.adj_offset + rec.adj_len as u64 * std::mem::size_of::<u32>() as u64;
+        let end = rec.adj_offset + rec.adj_len as u64 * size_of::<u32>() as u64;
         if end > max_adj_end {
             max_adj_end = end;
         }
@@ -120,10 +117,10 @@ pub fn load_graph_paged(path: &str) -> Result<Graph> {
     // Fill nodes
     g.nodes.reserve(node_count);
 
-    for (id, rec) in node_records.into_iter().enumerate() {
+    for rec in node_records {
         // vector
         let vec_off = rec.vec_offset as usize;
-        let vec_bytes = &vec_slab[vec_off..vec_off + dims * std::mem::size_of::<f32>()];
+        let vec_bytes = &vec_slab[vec_off..vec_off + dims * size_of::<f32>()];
         let floats: Vec<f32> = unsafe {
             let ptr = vec_bytes.as_ptr() as *const f32;
             std::slice::from_raw_parts(ptr, dims).to_vec()
@@ -139,11 +136,11 @@ pub fn load_graph_paged(path: &str) -> Result<Graph> {
             if remaining == 0 {
                 break;
             }
-            let cnt_bytes = &adj_slab[pos..pos + std::mem::size_of::<u32>()];
+            let cnt_bytes = &adj_slab[pos..pos + size_of::<u32>()];
             let cnt = unsafe {
                 *(cnt_bytes.as_ptr() as *const u32)
             } as usize;
-            pos += std::mem::size_of::<u32>();
+            pos += size_of::<u32>();
             remaining -= 1;
 
             if cnt == 0 {
@@ -153,12 +150,12 @@ pub fn load_graph_paged(path: &str) -> Result<Graph> {
 
             let mut neighbors = Vec::with_capacity(cnt);
             for _ in 0..cnt {
-                let nbytes = &adj_slab[pos..pos + std::mem::size_of::<u32>()];
+                let nbytes = &adj_slab[pos..pos + size_of::<u32>()];
                 let nid = unsafe {
                     *(nbytes.as_ptr() as *const u32)
                 };
                 neighbors.push(nid);
-                pos += std::mem::size_of::<u32>();
+                pos += size_of::<u32>();
                 remaining -= 1;
             }
             adj_list.push(neighbors);
@@ -174,7 +171,7 @@ pub fn load_graph_paged(path: &str) -> Result<Graph> {
 }
 
 fn body_to_superblock(body: &[u8]) -> Result<Superblock> {
-    if body.len() < std::mem::size_of::<Superblock>() {
+    if body.len() < size_of::<Superblock>() {
         bail!("Superblock page body too small");
     }
     let sb = unsafe {
@@ -187,7 +184,7 @@ fn validate_superblock(sb: &Superblock) -> Result<()> {
     if &sb.magic != crate::format::MAGIC_INDEX {
         bail!("Invalid index magic");
     }
-    if sb.page_size as usize != crate::format::PAGE_SIZE {
+    if sb.page_size as usize != PAGE_SIZE {
         bail!("Page size mismatch in index");
     }
     Ok(())

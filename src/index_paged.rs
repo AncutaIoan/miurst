@@ -26,7 +26,7 @@ impl PagedIndex {
         Ok(Self {
             store,
             superblock: sb,
-            node_rec_size: std::mem::size_of::<NodeRecord>(),
+            node_rec_size: size_of::<NodeRecord>(),
             per_page: node_records_per_page(),
         })
     }
@@ -76,7 +76,7 @@ impl PagedIndex {
         let dims = self.dims();
 
         // Total bytes of the embedding
-        let total_bytes = dims * std::mem::size_of::<f32>();
+        let total_bytes = dims * size_of::<f32>();
 
         // Allocate Vec<f32> directly — final buffer.
         let mut vec: Vec<f32> = Vec::with_capacity(dims);
@@ -138,7 +138,7 @@ impl PagedIndex {
             return Ok(Vec::new());
         }
 
-        let total_bytes = total_u32 * std::mem::size_of::<u32>();
+        let total_bytes = total_u32 * size_of::<u32>();
 
         // Allocate final buffer as u32s (no intermediate Vec<u8>).
         let mut data: Vec<u32> = Vec::with_capacity(total_u32);
@@ -218,7 +218,7 @@ impl PagedIndex {
 }
 
 fn body_to_superblock(body: &[u8]) -> Result<Superblock> {
-    if body.len() < std::mem::size_of::<Superblock>() {
+    if body.len() < size_of::<Superblock>() {
         bail!("Superblock body too small");
     }
 
