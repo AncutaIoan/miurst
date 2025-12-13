@@ -16,6 +16,7 @@ pub type MetaId = u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetaRecord {
+    //TODO THINKING OF getting rid of this for the time being and going full encrypted binary (not sure if it should be done at "db" or end user lvl
     /// Arbitrary JSON-like metadata (can be nested).
     pub data: JsonValue,
 }
