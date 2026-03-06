@@ -653,8 +653,8 @@ unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
     let mut sum_vec = _mm256_setzero_ps();
 
     while i + 8 <= len {
-        let va = _mm256_loadu_ps(a.as_ptr().add(i));
-        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+        let va = unsafe { _mm256_loadu_ps(unsafe { a.as_ptr().add(i) }) };
+        let vb = unsafe { _mm256_loadu_ps(unsafe { b.as_ptr().add(i) }) };
 
         let d = _mm256_sub_ps(va, vb);
         let sq = _mm256_mul_ps(d, d);
@@ -664,15 +664,15 @@ unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
         i += 8;
     }
 
-    let x = _mm256_hadd_ps(sum_vec, sum_vec);
-    let x = _mm256_hadd_ps(x, x);
+    let x = unsafe { _mm256_hadd_ps(sum_vec, sum_vec) };
+    let x = unsafe { _mm256_hadd_ps(x, x) };
 
     let low  = _mm256_castps256_ps128(x);
     let high = _mm256_extractf128_ps::<1>(x);
     let total = _mm_add_ps(low, high);
 
     let mut tmp = [0.0f32; 4];
-    _mm_storeu_ps(tmp.as_mut_ptr(), total);
+    unsafe { _mm_storeu_ps(tmp.as_mut_ptr(), total) };
 
     let mut sum = tmp[0];
 
@@ -696,8 +696,8 @@ unsafe fn l2_sse2(a: &[f32], b: &[f32]) -> f32 {
     let mut sum_vec = _mm_setzero_ps();
 
     while i + 4 <= len {
-        let va = _mm_loadu_ps(a.as_ptr().add(i));
-        let vb = _mm_loadu_ps(b.as_ptr().add(i));
+        let va = unsafe { _mm_loadu_ps(unsafe { a.as_ptr().add(i) }) };
+        let vb = unsafe { _mm_loadu_ps(unsafe { b.as_ptr().add(i) }) };
 
         let d = _mm_sub_ps(va, vb);
         let sq = _mm_mul_ps(d, d);
@@ -707,11 +707,11 @@ unsafe fn l2_sse2(a: &[f32], b: &[f32]) -> f32 {
         i += 4;
     }
 
-    let x = _mm_hadd_ps(sum_vec, sum_vec);
-    let x = _mm_hadd_ps(x, x);
+    let x = unsafe { _mm_hadd_ps(sum_vec, sum_vec) };
+    let x = unsafe { _mm_hadd_ps(x, x) };
 
     let mut tmp = [0.0f32; 4];
-    _mm_storeu_ps(tmp.as_mut_ptr(), x);
+    unsafe { _mm_storeu_ps(tmp.as_mut_ptr(), x) };
 
     let mut sum = tmp[0];
 

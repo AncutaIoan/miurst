@@ -79,12 +79,8 @@ impl PagedIndex {
         let total_bytes = dims * size_of::<f32>();
 
         // Allocate Vec<f32> directly — final buffer.
-        let mut vec: Vec<f32> = Vec::with_capacity(dims);
-
-        // SAFETY: we'll fully initialize all `dims` f32s before reading.
-        unsafe {
-            vec.set_len(dims);
-        }
+        let mut vec: Vec<std::mem::MaybeUninit<f32>> = Vec::with_capacity(dims);
+        unsafe { vec.set_len(dims); }
 
         let mut remaining = total_bytes;
         let mut slab_off = rec.vec_offset as usize;
@@ -125,7 +121,7 @@ impl PagedIndex {
             bail!("embedding: incomplete slab read");
         }
 
-        Ok(vec)
+        Ok(unsafe { vec.into_iter().map(|x| x.assume_init()).collect() })
     }
 
     /// Return adjacency lists as Vec<Vec<u32>> for a node.
@@ -141,7 +137,7 @@ impl PagedIndex {
         let total_bytes = total_u32 * size_of::<u32>();
 
         // Allocate final buffer as u32s (no intermediate Vec<u8>).
-        let mut data: Vec<u32> = Vec::with_capacity(total_u32);
+        let mut data: Vec<std::mem::MaybeUninit<u32>> = Vec::with_capacity(total_u32);
         unsafe {
             data.set_len(total_u32);
         }
@@ -185,6 +181,7 @@ impl PagedIndex {
         }
 
         // Now `data` is the full sequence of u32s: [cnt, n0, n1, ..., cnt, ...]
+        let data: Vec<u32> = unsafe { data.into_iter().map(|x| x.assume_init()).collect() };
         let mut res: Vec<Vec<u32>> = Vec::new();
         let mut pos = 0usize;
 

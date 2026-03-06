@@ -46,7 +46,7 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
     // Body per page = PAGE_SIZE - header
     let body_size = (PAGE_SIZE - PAGE_HEADER_SIZE) as u64;
     let vec_slab_pages =
-        ((vec_bytes_total + body_size - 1) / body_size) as u32;
+        vec_bytes_total.div_ceil(body_size) as u32;
 
     // Adjacency slab: count how many u32 entries we need total
     let mut total_adj_entries: u64 = 0;
@@ -62,7 +62,7 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
     let adj_bytes_total =
         total_adj_entries * size_of::<u32>() as u64;
     let adj_slab_pages =
-        ((adj_bytes_total + body_size - 1) / body_size) as u32;
+        adj_bytes_total.div_ceil(body_size) as u32;
 
     // Page layout:
     //  page 0: superblock
@@ -123,7 +123,7 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
     let mut next_adj_offset: u64 = 0;
 
     // Fill vector + adjacency slabs and node records
-    for (_, node) in graph.nodes.iter().enumerate() {
+    for node in &graph.nodes {
         // ---- Vectors ----
         let vec_offset = next_vec_offset;
         let floats = &node.embedding;
@@ -208,14 +208,14 @@ pub fn save_graph_paged(graph: &Graph, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_slab_pages(vec_slab_pages: u32, vec_slab_start: u32, store: &mut PageStore, vec_slab: &mut Vec<u8>) -> Result<()> {
-    let mut remaining = &vec_slab[..];
+fn write_slab_pages(vec_slab_pages: u32, vec_slab_start: u32, store: &mut PageStore, vec_slab: &mut [u8]) -> Result<()> {
+    let mut remaining = vec_slab;
     for page_i in 0..vec_slab_pages {
         let pid = vec_slab_start + page_i;
         let chunk_len = (PAGE_SIZE - PAGE_HEADER_SIZE).min(remaining.len());
         let chunk = &remaining[..chunk_len];
         store.write_page_body(pid, chunk)?;
-        remaining = &remaining[chunk_len..];
+        remaining = &mut remaining[chunk_len..];
     }
     Ok(())
 }

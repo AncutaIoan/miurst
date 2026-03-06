@@ -22,6 +22,7 @@ pub struct MetaRecord {
 }
 
 pub struct MetaStore {
+    #[allow(dead_code)]
     path: PathBuf,
     file: File,
     offsets: Vec<u64>,
@@ -36,6 +37,7 @@ impl MetaStore {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path_buf)?;
 
         let offsets = if file_exists {

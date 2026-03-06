@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub type ChunkId = u64;
 
 pub struct ChunkStore {
+    #[allow(dead_code)]
     path: PathBuf,
     file: File,
     /// Offsets of each chunk record in the file (where the length prefix starts).
@@ -22,7 +23,6 @@ impl ChunkStore {
         // IMPORTANT: use append(true) for fast writes.
         let mut file = OpenOptions::new()
             .read(true)
-            .write(true)
             .append(true)
             .create(true)
             .open(&path_buf)?;

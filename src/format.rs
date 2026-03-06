@@ -104,7 +104,7 @@ pub fn node_records_per_page() -> usize {
 /// Total pages needed for given node count.
 pub fn node_table_pages_for_nodes(node_count: usize) -> usize {
     let per_page = node_records_per_page().max(1);
-    (node_count + per_page - 1) / per_page
+    node_count.div_ceil(per_page)
 }
 
 /// File offset (in bytes) of a given page.

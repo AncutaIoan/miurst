@@ -27,6 +27,10 @@ impl IdMap {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Set mapping for a given HNSW node id.
     pub fn set(&mut self, node_id: usize, chunk_id: ChunkId, meta_id: MetaId) {
         if node_id >= self.entries.len() {
