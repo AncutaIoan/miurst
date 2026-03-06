@@ -8,4 +8,5 @@ pub mod index_loader;
 pub mod chunkstore;
 pub mod metastore;
 pub mod embedded_db;
+pub mod errors;
 pub mod idmap;

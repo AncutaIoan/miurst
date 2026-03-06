@@ -1,6 +1,6 @@
 use serde_json::json;
 use anyhow::Result;
-use miurst::embedded_db::EmbeddedDB;
+use miurst::embedded_db::{EmbeddedDB, BatchItem};
 
 fn fake_embed(text: &str) -> Vec<f32> {
     let mut v: Vec<f32> =
@@ -53,6 +53,44 @@ async fn test_embedded_db_insert_query() -> Result<()> {
     let hits2 = db2.query(emb.clone(), 5, 32).await?;
     assert!(!hits2.is_empty());
     assert_eq!(hits2[0].chunk, text);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_batch_insert() -> Result<()> {
+    let chunk_file = "test_batch_chunks.db";
+    let meta_file = "test_batch_meta.db";
+    let wal_file = "test_batch_wal.log";
+
+    // Clean
+    let _ = std::fs::remove_file(chunk_file);
+    let _ = std::fs::remove_file(meta_file);
+    let _ = std::fs::remove_file(wal_file);
+
+    let db = EmbeddedDB::new(16, 64, chunk_file, meta_file, wal_file)?;
+
+    let items = vec![
+        BatchItem {
+            embedding: fake_embed("Hello world"),
+            text_chunk: "Hello world".to_string(),
+            metadata: json!({"type": "greeting"}),
+        },
+        BatchItem {
+            embedding: fake_embed("Goodbye world"),
+            text_chunk: "Goodbye world".to_string(),
+            metadata: json!({"type": "farewell"}),
+        },
+    ];
+
+    let ids = db.batch_insert(items).await?;
+    assert_eq!(ids.len(), 2);
+
+    // Query to verify
+    let query_emb = fake_embed("Hello world");
+    let hits = db.query(query_emb, 5, 32).await?;
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].chunk, "Hello world");
 
     Ok(())
 }
